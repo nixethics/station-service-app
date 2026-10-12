@@ -407,15 +407,130 @@ def onglet_charges():
     categories = df.groupby("type")["montant"].sum()
     st.bar_chart(categories)
 
+def onglet_benefice():
+    st.subheader("💹 Bénéfice")
+    st.caption("Comparaison entre les recettes (ventes) et les coûts d'achat "
+               "du mois choisi.")
+
+    mois_options = []
+    today = date.today()
+    for i in range(12):
+        m = today.month - i
+        y = today.year
+        while m <= 0:
+            m += 12
+            y -= 1
+        mois_options.append(date(y, m, 1))
+
+    mois = st.selectbox(
+        "Mois",
+        mois_options,
+        format_func=lambda d: d.strftime("%B %Y"),
+        key="mois_benefice_gerant",
+    )
+    mois_iso = mois.isoformat()
+    if mois.month == 12:
+        mois_fin = date(mois.year + 1, 1, 1) - timedelta(days=1)
+    else:
+        mois_fin = date(mois.year, mois.month + 1, 1) - timedelta(days=1)
+
+    carburants = {c["id"]: c["nom"] for c in
+                  conn.table("carburants").select("id,nom").execute().data}
+
+    # === VENTES ===
+    res_v = (conn.table("mouvements_journaliers")
+             .select("*")
+             .gte("date", mois_iso)
+             .lte("date", mois_fin.isoformat())
+             .execute())
+    df_v = pd.DataFrame(res_v.data) if res_v.data else pd.DataFrame()
+
+    # === ACHATS ===
+    res_a = (conn.table("achats")
+             .select("*")
+             .eq("type_operation", "reception")
+             .gte("date", mois_iso)
+             .lte("date", mois_fin.isoformat())
+             .execute())
+    df_a = pd.DataFrame(res_a.data) if res_a.data else pd.DataFrame()
+
+    # Ajouter colonne carburant
+    if not df_v.empty:
+        df_v["carburant"] = df_v["carburant_id"].map(carburants)
+    if not df_a.empty:
+        df_a["carburant"] = df_a["carburant_id"].map(carburants)
+
+    # === Indicateurs globaux ===
+    recette_totale = df_v["recette"].sum() if not df_v.empty else 0
+    achats_total = df_a["montant"].sum() if not df_a.empty else 0
+    benefice = recette_totale - achats_total
+
+    col1, col2, col3 = st.columns(3)
+    col1.metric("Recettes (ventes)", f"{recette_totale:,.0f} F")
+    col2.metric("Achats (coût carburant)", f"{achats_total:,.0f} F")
+    if benefice >= 0:
+        col3.metric("💰 Bénéfice brut", f"{benefice:,.0f} F")
+    else:
+        col3.metric("⚠️ Perte", f"{benefice:,.0f} F")
+
+    # === Détail par carburant ===
+    st.markdown("### Détail par carburant")
+
+    if not df_v.empty or not df_a.empty:
+        if not df_v.empty:
+            recap_v = df_v.groupby("carburant").agg(
+                litres_vendus=("ventes", "sum"),
+                recette=("recette", "sum"),
+            )
+        else:
+            recap_v = pd.DataFrame(columns=["litres_vendus", "recette"])
+
+        if not df_a.empty:
+            recap_a = df_a.groupby("carburant").agg(
+                litres_achetes=("quantite", "sum"),
+                cout_achat=("montant", "sum"),
+            )
+        else:
+            recap_a = pd.DataFrame(columns=["litres_achetes", "cout_achat"])
+
+        recap = recap_v.join(recap_a, how="outer").fillna(0)
+        if "recette" in recap.columns and "cout_achat" in recap.columns:
+            recap["marge"] = recap["recette"] - recap["cout_achat"]
+            recap["marge_pct"] = (recap["marge"] / recap["recette"].replace(0, 1) * 100).round(1)
+        st.dataframe(recap, use_container_width=True)
+
+        if not recap.empty and "recette" in recap.columns and "cout_achat" in recap.columns:
+            chart_data = recap[["recette", "cout_achat", "marge"]]
+            st.bar_chart(chart_data)
+    else:
+        st.info("Aucune donnée pour ce mois.")
+
+    # === Détail des réceptions ===
+    if not df_a.empty:
+        st.markdown("### Détail des réceptions")
+        cols_ok = [c for c in ["date", "carburant", "quantite",
+                                "prix_unitaire", "montant", "fournisseur"]
+                   if c in df_a.columns]
+        st.dataframe(df_a[cols_ok], use_container_width=True)
+
+    # === Détail des ventes ===
+    if not df_v.empty:
+        st.markdown("### Détail des ventes")
+        cols_ok = [c for c in ["date", "carburant", "ventes",
+                                "prix_vente", "recette"]
+                   if c in df_v.columns]
+        st.dataframe(df_v[cols_ok], use_container_width=True)
+
 def afficher():
     st.header("📊 Tableau de bord (Gérant)")
 
-    tab1, tab2, tab3, tab4, tab5 = st.tabs([
+    tab1, tab2, tab3, tab4, tab5, tab6 = st.tabs([
         "🕒 Stats Pompistes",
         "📒 Stats Comptable",
         "🔍 Comparatif",
         "📅 Totaux mensuels",
         "💰 Charges",
+        "💹 Bénéfice",
     ])
     with tab1:
         onglet_pompiste()
@@ -427,3 +542,5 @@ def afficher():
         onglet_totaux_mensuels()
     with tab5:
         onglet_charges()
+    with tab6:
+        onglet_benefice()

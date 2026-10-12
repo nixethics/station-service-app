@@ -13,17 +13,26 @@ if not utilisateur:
 # === Infos utilisateur ===
 role = utilisateur["role"]
 nom = utilisateur["nom"]
-
 st.sidebar.title("⛽ Station-Service")
 st.sidebar.markdown(f"**{nom}**")
 st.sidebar.caption(f"Rôle : {role}")
-st.sidebar.markdown("---")
 
+# === Affichage des prix actuels ===
+st.sidebar.markdown("---")
+st.sidebar.markdown("**💵 Prix actuels**")
+from utils import get_carburants, get_prix_au
+from datetime import date as _date
+for c in get_carburants():
+    prix = get_prix_au(c["id"], _date.today())
+    st.sidebar.markdown(f"**{c['nom']}** : {prix:,.0f} F/L")
+
+st.sidebar.markdown("---")
 # === Vues accessibles selon le rôle ===
 VUES_AUTORISEES = {
-    "admin":      ["📝 Comptable", "📊 Gérant", "⛽ Pompiste", "📨 Secrétaire", "⚙️ Admin"],
-    "gerant":     ["📊 Gérant"],
-    "comptable":  ["📝 Comptable", "📊 Gérant"],
+    "admin":      ["💵 Prix carburants", "📝 Comptable", "📊 Gérant",
+                   "⛽ Pompiste", "📨 Secrétaire", "⚙️ Admin"],
+    "gerant":     ["💵 Prix carburants", "📊 Gérant"],
+    "comptable":  ["💵 Prix carburants", "📝 Comptable", "📊 Gérant"],
     "pompiste":   ["⛽ Pompiste", "📨 Secrétaire"],
     "secretaire": ["📨 Secrétaire"],
 }
@@ -46,8 +55,11 @@ import vue_gerant
 import vue_pompiste
 import vue_secretaire
 import vue_admin
+import vue_prix
 
-if page == "📝 Comptable":
+if page == "💵 Prix carburants":
+    vue_prix.afficher()
+elif page == "📝 Comptable":
     vue_comptable.afficher()
 elif page == "📊 Gérant":
     vue_gerant.afficher()

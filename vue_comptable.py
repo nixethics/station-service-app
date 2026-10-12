@@ -4,6 +4,7 @@ from datetime import date, timedelta
 from utils import (
     get_stock_fin_veille,
     get_prix_actuel,
+    get_prix_au,
     get_carburants,
     sauvegarder_mouvement,
     log_audit,
@@ -25,7 +26,7 @@ def onglet_saisie_jour():
     for c in carburants:
         st.markdown(f"### {c['nom']}")
         stock_debut = get_stock_fin_veille(c["id"], jour)
-        prix = get_prix_actuel(c["id"])
+        prix = get_prix_au(c["id"], jour)
 
         st.caption(f"Stock début (reprise veille) : {stock_debut:.0f} L  |  "
                    f"Prix actuel : {prix:.0f} F/L")
@@ -358,7 +359,15 @@ def onglet_receptions_commandes():
             quantite = st.number_input(
                 "Quantité (L)", min_value=0.0, step=1.0, key="op_qte"
             )
+            prix_unitaire = st.number_input(
+                "Prix d'achat (F/L)",
+                min_value=0.0, step=10.0, value=0.0, key="op_prix"
+            )
             fournisseur = st.text_input("Fournisseur (optionnel)", key="op_fourn")
+
+        montant_calcule = quantite * prix_unitaire
+
+        st.markdown(f"**Montant calculé : {montant_calcule:,.0f} F**")
 
         submit = st.form_submit_button("💾 Enregistrer", use_container_width=True)
 
@@ -369,8 +378,8 @@ def onglet_receptions_commandes():
                 "carburant_id": c["id"],
                 "quantite": quantite if "Réception" in type_op else 0,
                 "quantite_commandee": quantite if "Commande" in type_op else None,
-                "prix_unitaire": 0,
-                "montant": 0,
+                "prix_unitaire": prix_unitaire,
+                "montant": montant_calcule,
                 "fournisseur": fournisseur or None,
                 "type_operation": "reception" if "Réception" in type_op else "commande",
             }
@@ -400,13 +409,26 @@ def onglet_receptions_commandes():
     if res.data:
         df = pd.DataFrame(res.data)
         df["carburant"] = df["carburant_id"].map({c["id"]: c["nom"] for c in carburants})
+
+        # Sous-totaux
+        receptions = df[df["type_operation"] == "reception"]
+        commandes = df[df["type_operation"] == "commande"]
+
+        col1, col2, col3 = st.columns(3)
+        col1.metric("Réceptions ce mois",
+                    f"{receptions['quantite'].sum():,.0f} L")
+        col2.metric("Commandes ce mois",
+                    f"{commandes['quantite_commandee'].fillna(0).sum():,.0f} L")
+        col3.metric("Montant total achats",
+                    f"{receptions['montant'].sum():,.0f} F")
+
         cols = ["date", "type_operation", "carburant", "numero_bl",
-                "numero_bc", "quantite", "quantite_commandee", "fournisseur"]
+                "numero_bc", "quantite", "quantite_commandee",
+                "prix_unitaire", "montant", "fournisseur"]
         cols = [c for c in cols if c in df.columns]
         st.dataframe(df[cols], use_container_width=True)
     else:
         st.info("Aucune opération ce mois.")
-
 
 # ============================================================
 # Onglet 5 — Historique et correction
@@ -604,16 +626,133 @@ def onglet_historique():
 
 
 # ============================================================
+# Onglet benefice
+# ============================================================
+def onglet_benefice():
+    st.subheader("💹 Bénéfice")
+    st.caption("Comparaison entre les recettes (ventes) et les coûts d'achat "
+               "(carburant livré) pour calculer le bénéfice brut.")
+
+    mois_options = []
+    today = date.today()
+    for i in range(12):
+        m = today.month - i
+        y = today.year
+        while m <= 0:
+            m += 12
+            y -= 1
+        mois_options.append(date(y, m, 1))
+
+    mois = st.selectbox(
+        "Mois",
+        mois_options,
+        format_func=lambda d: d.strftime("%B %Y"),
+        key="mois_benefice",
+    )
+    mois_iso = mois.isoformat()
+    if mois.month == 12:
+        mois_fin = date(mois.year + 1, 1, 1) - timedelta(days=1)
+    else:
+        mois_fin = date(mois.year, mois.month + 1, 1) - timedelta(days=1)
+
+    carburants = get_carburants()
+    carburants_map = {c["id"]: c["nom"] for c in carburants}
+
+    # === RECETTES (ventes du mois) ===
+    res_v = (conn.table("mouvements_journaliers")
+             .select("*")
+             .gte("date", mois_iso)
+             .lte("date", mois_fin.isoformat())
+             .execute())
+    df_v = pd.DataFrame(res_v.data) if res_v.data else pd.DataFrame()
+
+    # === ACHATS (réceptions du mois) ===
+    res_a = (conn.table("achats")
+             .select("*")
+             .eq("type_operation", "reception")
+             .gte("date", mois_iso)
+             .lte("date", mois_fin.isoformat())
+             .execute())
+    df_a = pd.DataFrame(res_a.data) if res_a.data else pd.DataFrame()
+
+    # === Ajouter la colonne carburant en priorité (avant tout usage) ===
+    if not df_v.empty:
+        df_v["carburant"] = df_v["carburant_id"].map(carburants_map)
+    if not df_a.empty:
+        df_a["carburant"] = df_a["carburant_id"].map(carburants_map)
+
+    # === Indicateurs globaux ===
+    recette_totale = df_v["recette"].sum() if not df_v.empty else 0
+    achats_total = df_a["montant"].sum() if not df_a.empty else 0
+    benefice = recette_totale - achats_total
+
+    col1, col2, col3 = st.columns(3)
+    col1.metric("Recettes (ventes)", f"{recette_totale:,.0f} F")
+    col2.metric("Achats (coût carburant)", f"{achats_total:,.0f} F")
+    if benefice >= 0:
+        col3.metric("💰 Bénéfice brut", f"{benefice:,.0f} F")
+    else:
+        col3.metric("⚠️ Perte", f"{benefice:,.0f} F")
+
+    # === Détail par carburant ===
+    st.markdown("### Détail par carburant")
+
+    if not df_v.empty or not df_a.empty:
+        if not df_v.empty:
+            recap_v = df_v.groupby("carburant").agg(
+                litres_vendus=("ventes", "sum"),
+                recette=("recette", "sum"),
+            )
+        else:
+            recap_v = pd.DataFrame(columns=["litres_vendus", "recette"])
+
+        if not df_a.empty:
+            recap_a = df_a.groupby("carburant").agg(
+                litres_achetes=("quantite", "sum"),
+                cout_achat=("montant", "sum"),
+            )
+        else:
+            recap_a = pd.DataFrame(columns=["litres_achetes", "cout_achat"])
+
+        recap = recap_v.join(recap_a, how="outer").fillna(0)
+        if "recette" in recap.columns and "cout_achat" in recap.columns:
+            recap["marge"] = recap["recette"] - recap["cout_achat"]
+            recap["marge_pct"] = (recap["marge"] / recap["recette"].replace(0, 1) * 100).round(1)
+        st.dataframe(recap, use_container_width=True)
+
+        if not recap.empty and "recette" in recap.columns and "cout_achat" in recap.columns:
+            chart_data = recap[["recette", "cout_achat", "marge"]]
+            st.bar_chart(chart_data)
+    else:
+        st.info("Aucune donnée pour ce mois.")
+
+    # === Détail des réceptions ===
+    if not df_a.empty:
+        st.markdown("### Détail des réceptions du mois")
+        cols_ok = [c for c in ["date", "carburant", "quantite",
+                                "prix_unitaire", "montant", "fournisseur"]
+                   if c in df_a.columns]
+        st.dataframe(df_a[cols_ok], use_container_width=True)
+
+    # === Détail des ventes ===
+    if not df_v.empty:
+        st.markdown("### Détail des ventes du mois")
+        cols_ok = [c for c in ["date", "carburant", "ventes",
+                                "prix_vente", "recette"]
+                   if c in df_v.columns]
+        st.dataframe(df_v[cols_ok], use_container_width=True)
+# ============================================================
 # Fonction principale
 # ============================================================
 def afficher():
     st.header("📝 Espace Comptable")
 
-    tab1, tab2, tab3, tab4, tab5 = st.tabs([
+    tab1, tab2, tab3, tab4, tab5, tab6 = st.tabs([
         "✍️ Saisie du jour",
         "📅 Totaux mensuels",
         "💰 Charges",
         "📦 Réceptions / Commandes",
+        "💹 Bénéfice",
         "📜 Historique et correction",
     ])
     with tab1:
@@ -625,4 +764,6 @@ def afficher():
     with tab4:
         onglet_receptions_commandes()
     with tab5:
+        onglet_benefice()
+    with tab6:
         onglet_historique()

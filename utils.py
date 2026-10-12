@@ -25,13 +25,40 @@ def get_stock_fin_veille(carburant_id: int, jour: date):
 
 
 def get_prix_actuel(carburant_id: int):
-    """Récupère le prix de vente actuel d'un carburant"""
-    result = (conn.table("carburants")
-              .select("prix_vente_actuel")
-              .eq("id", carburant_id)
-              .execute())
-    return float(result.data[0]["prix_vente_actuel"])
+    """Récupère le prix de vente actuel d'un carburant (prix du jour)."""
+    return get_prix_au(carburant_id, date.today())
 
+
+def get_prix_au(carburant_id: int, jour):
+    """
+    Récupère le prix de vente en vigueur à une date donnée.
+    Utilise la table prix_historique.
+    """
+    if isinstance(jour, str):
+        jour_iso = jour
+    else:
+        jour_iso = jour.isoformat()
+
+    result = (conn.table("prix_historique")
+              .select("prix_vente")
+              .eq("carburant_id", carburant_id)
+              .lte("date_debut", jour_iso)
+              .or_(f"date_fin.is.null,date_fin.gte.{jour_iso}")
+              .order("date_debut", desc=True)
+              .limit(1)
+              .execute())
+
+    if result.data:
+        return float(result.data[0]["prix_vente"])
+
+    # Fallback : si rien dans l'historique, on prend le prix du carburant
+    fallback = (conn.table("carburants")
+                .select("prix_vente_actuel")
+                .eq("id", carburant_id)
+                .execute())
+    if fallback.data:
+        return float(fallback.data[0]["prix_vente_actuel"])
+    return 0.0
 
 def get_carburants():
     result = conn.table("carburants").select("*").order("id").execute()

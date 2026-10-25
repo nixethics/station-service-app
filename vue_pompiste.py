@@ -3,7 +3,45 @@ from datetime import datetime, date
 from fpdf import FPDF
 from utils import conn, get_carburants
 
+# ============================================================
+# TAUX DE CHANGE (modifiables si besoin)
+# ============================================================
+TAUX_EUR_KMF = 491.96775   # 1 EUR = 491,96775 KMF
+TAUX_USD_KMF = 439.18      # 1 USD ≈ 439,18 KMF (référence Wise oct. 2026)
 
+DEVISES = ["KMF (F)", "EUR (€)", "USD ($)"]
+
+
+def convertir_en_kmf(montant, devise):
+    """Convertit un montant (dans la devise choisie) en KMF."""
+    if devise.startswith("EUR"):
+        return montant * TAUX_EUR_KMF
+    if devise.startswith("USD"):
+        return montant * TAUX_USD_KMF
+    return montant  # KMF
+
+
+def convertir_depuis_kmf(montant_kmf, devise):
+    """Convertit un montant en KMF vers la devise choisie."""
+    if devise.startswith("EUR"):
+        return montant_kmf / TAUX_EUR_KMF
+    if devise.startswith("USD"):
+        return montant_kmf / TAUX_USD_KMF
+    return montant_kmf
+
+
+def formater_montant(montant, devise):
+    """Formate l'affichage selon la devise (0 décimale pour KMF, 2 pour EUR/USD)."""
+    if devise.startswith("KMF"):
+        return f"{montant:,.0f} F"
+    if devise.startswith("EUR"):
+        return f"{montant:,.2f} €"
+    return f"{montant:,.2f} $"
+
+
+# ============================================================
+# Génération PDF — Facture multi-lignes
+# ============================================================
 def generer_pdf_facture_multi(data):
     pdf = FPDF()
     pdf.add_page()
@@ -82,7 +120,9 @@ def generer_pdf_facture_multi(data):
     return bytes(pdf.output())
 
 
-
+# ============================================================
+# Onglet 1 — Vente rapide (version multi-devises)
+# ============================================================
 def onglet_vente_rapide():
     st.subheader("Vente rapide")
 
@@ -92,16 +132,18 @@ def onglet_vente_rapide():
                 "carburant": "Essence",
                 "mode": "Montant → Litres",
                 "montant": 0.0,
+                "devise_montant": "KMF (F)",
                 "litres": 0.0,
                 "billet": 0.0,
+                "devise_billet": "KMF (F)",
+                "devise_monnaie": "KMF (F)",
                 "matricule": "",
                 "nom_client": "",
                 "ticket": None,
             } for p in [1, 2, 3, 4]
         }
 
-    pompe = st.radio("Pompe active", [1, 2, 3, 4], horizontal=True,
-                     key="pompe_active")
+    pompe = st.radio("Pompe active", [1, 2, 3, 4], horizontal=True, key="pompe_active")
     st.caption(f"Vous travaillez sur la **pompe n°{pompe}**")
     st.markdown("---")
 
@@ -127,12 +169,10 @@ def onglet_vente_rapide():
             else:
                 st.caption("Ajoutez un nom client pour activer WhatsApp")
         with col2:
-            if st.button("✅ Marquer comme envoyé",
-                         use_container_width=True,
+            if st.button("✅ Marquer comme envoyé", use_container_width=True,
                          key=f"marq_{pompe}_{ticket['numero']}"):
                 conn.table("ventes_pompe").update({
-                    "envoye": True,
-                    "envoye_par": "pompiste",
+                    "envoye": True, "envoye_par": "pompiste",
                 }).eq("numero_ticket", ticket["numero"]).execute()
                 st.success("Marquée comme envoyée")
 
@@ -140,24 +180,24 @@ def onglet_vente_rapide():
 
         col1, col2 = st.columns(2)
         with col1:
-            if st.button("🔄 Nouvelle vente sur cette pompe",
-                         type="primary",
-                         use_container_width=True,
-                         key=f"nv_{pompe}"):
+            if st.button("🔄 Nouvelle vente sur cette pompe", type="primary",
+                         use_container_width=True, key=f"nv_{pompe}"):
                 st.session_state.pompes_data[pompe] = {
                     "carburant": "Essence",
                     "mode": "Montant → Litres",
                     "montant": 0.0,
+                    "devise_montant": "KMF (F)",
                     "litres": 0.0,
                     "billet": 0.0,
+                    "devise_billet": "KMF (F)",
+                    "devise_monnaie": "KMF (F)",
                     "matricule": "",
                     "nom_client": "",
                     "ticket": None,
                 }
                 st.rerun()
         with col2:
-            if st.button("❌ Fermer le ticket",
-                         use_container_width=True,
+            if st.button("❌ Fermer le ticket", use_container_width=True,
                          key=f"ferm_{pompe}"):
                 st.session_state.pompes_data[pompe]["ticket"] = None
                 st.rerun()
@@ -165,18 +205,16 @@ def onglet_vente_rapide():
 
     carburants = get_carburants()
     noms = [c["nom"] for c in carburants]
-
     try:
         index_carb = noms.index(data["carburant"])
     except ValueError:
         index_carb = 0
 
-    choix = st.radio("Carburant", noms, index=index_carb,
-                     horizontal=True, key=f"carb_{pompe}")
+    choix = st.radio("Carburant", noms, index=index_carb, horizontal=True,
+                     key=f"carb_{pompe}")
     data["carburant"] = choix
     c = next(x for x in carburants if x["nom"] == choix)
     prix = float(c["prix_vente_actuel"])
-
     st.caption(f"Prix du jour : {prix:.0f} F/L")
 
     modes = ["Montant → Litres", "Litres → Prix"]
@@ -185,67 +223,121 @@ def onglet_vente_rapide():
     except ValueError:
         index_mode = 0
 
-    mode = st.radio("Mode", modes, index=index_mode,
-                    horizontal=True, key=f"mode_{pompe}")
+    mode = st.radio("Mode", modes, index=index_mode, horizontal=True,
+                    key=f"mode_{pompe}")
     data["mode"] = mode
 
+    montant_kmf = 0.0
+
     if mode == "Montant → Litres":
-        montant = st.number_input(
-            "Montant donné par le client (F)",
-            min_value=0.0, step=100.0,
-            value=float(data["montant"]),
-            key=f"montant_{pompe}"
-        )
-        data["montant"] = montant
-        litres = montant / prix if prix > 0 else 0
+        col_dev, col_val = st.columns([1, 2])
+        with col_dev:
+            devise_montant = st.selectbox(
+                "Devise",
+                DEVISES,
+                index=DEVISES.index(data["devise_montant"]),
+                key=f"dev_montant_{pompe}",
+            )
+            data["devise_montant"] = devise_montant
+        with col_val:
+            montant = st.number_input(
+                "Montant donné par le client",
+                min_value=0.0,
+                step=100.0 if devise_montant.startswith("KMF") else 1.0,
+                value=float(data["montant"]),
+                key=f"montant_{pompe}",
+            )
+            data["montant"] = montant
+
+        montant_kmf = convertir_en_kmf(montant, devise_montant)
+        if not devise_montant.startswith("KMF"):
+            st.caption(f"≈ {montant_kmf:,.0f} F")
+
+        litres = montant_kmf / prix if prix > 0 else 0
         st.metric("Litres à servir", f"{litres:.2f} L")
+
     else:
         litres = st.number_input(
             "Litres demandés",
-            min_value=0.0, step=1.0,
+            min_value=0.0,
+            step=1.0,
             value=float(data["litres"]),
-            key=f"litres_{pompe}"
+            key=f"litres_{pompe}",
         )
         data["litres"] = litres
-        montant = litres * prix
-        st.metric("Montant à payer", f"{montant:,.0f} F")
+        montant_kmf = litres * prix
+        st.metric("Montant à payer", f"{montant_kmf:,.0f} F")
 
-    billet = st.number_input(
-        "Billet reçu (F)",
-        min_value=0.0, step=100.0,
-        value=float(data["billet"]),
-        key=f"billet_{pompe}"
-    )
-    data["billet"] = billet
+    st.markdown("### Billet reçu")
+    col_b1, col_b2 = st.columns([1, 2])
+    with col_b1:
+        devise_billet = st.selectbox(
+            "Devise billet",
+            DEVISES,
+            index=DEVISES.index(data["devise_billet"]),
+            key=f"dev_billet_{pompe}",
+        )
+        data["devise_billet"] = devise_billet
+    with col_b2:
+        billet = st.number_input(
+            "Montant reçu",
+            min_value=0.0,
+            step=100.0 if devise_billet.startswith("KMF") else 1.0,
+            value=float(data["billet"]),
+            key=f"billet_{pompe}",
+        )
+        data["billet"] = billet
 
-    monnaie = 0.0
-    if billet > 0:
-        monnaie = billet - montant
-        if monnaie < 0:
-            st.error(f"❌ Billet insuffisant. Manque : {abs(monnaie):,.0f} F")
+    billet_kmf = convertir_en_kmf(billet, devise_billet)
+    if not devise_billet.startswith("KMF"):
+        st.caption(f"≈ {billet_kmf:,.0f} F")
+
+    monnaie_kmf = billet_kmf - montant_kmf
+
+    if billet_kmf > 0:
+        if monnaie_kmf < 0:
+            manque_kmf = abs(monnaie_kmf)
+            st.error("❌ Billet insuffisant.")
+            st.markdown(f"**Il manque : {formater_montant(manque_kmf, devise_billet)}**")
+            st.caption(
+                f"Équivalent : "
+                f"{formater_montant(manque_kmf, 'KMF (F)')} | "
+                f"{formater_montant(convertir_depuis_kmf(manque_kmf, 'EUR (€)'), 'EUR (€)')} | "
+                f"{formater_montant(convertir_depuis_kmf(manque_kmf, 'USD ($)'), 'USD ($)')}"
+            )
         else:
-            st.success(f"💰 Monnaie à rendre : {monnaie:,.0f} F")
+            devise_monnaie = st.selectbox(
+                "Rendre la monnaie en",
+                DEVISES,
+                index=DEVISES.index(data["devise_monnaie"]),
+                key=f"dev_monnaie_{pompe}",
+            )
+            data["devise_monnaie"] = devise_monnaie
+
+            # Affichage principal
+            monnaie_affichee = convertir_depuis_kmf(monnaie_kmf, devise_monnaie)
+            st.success(f"💰 Monnaie à rendre : {formater_montant(monnaie_affichee, devise_monnaie)}")
+            
+            # Affichage des équivalents dans toutes les devises
+            eq_kmf = formater_montant(monnaie_kmf, "KMF (F)")
+            eq_eur = formater_montant(convertir_depuis_kmf(monnaie_kmf, "EUR (€)"), "EUR (€)")
+            eq_usd = formater_montant(convertir_depuis_kmf(monnaie_kmf, "USD ($)"), "USD ($)")
+            
+            st.markdown(f"**Équivalents :** {eq_kmf} | {eq_eur} | {eq_usd}")
 
     st.subheader("Informations client (optionnel)")
     col_a, col_b = st.columns(2)
     with col_a:
-        matricule = st.text_input(
-            "Matricule du véhicule",
-            value=data["matricule"],
-            key=f"mat_{pompe}"
-        )
+        matricule = st.text_input("Matricule du véhicule", value=data["matricule"],
+                                  key=f"mat_{pompe}")
         data["matricule"] = matricule
     with col_b:
-        nom_client = st.text_input(
-            "Nom du client",
-            value=data["nom_client"],
-            key=f"nom_{pompe}"
-        )
+        nom_client = st.text_input("Nom du client", value=data["nom_client"],
+                                   key=f"nom_{pompe}")
         data["nom_client"] = nom_client
 
-    if st.button("✅ Valider la vente",
-                 type="primary",
-                 key=f"val_{pompe}") and billet >= montant and montant > 0:
+    if st.button("✅ Valider la vente", type="primary",
+                 key=f"val_{pompe}") and billet_kmf >= montant_kmf and montant_kmf > 0:
         now = datetime.now()
         num = now.strftime("%Y%m%d-%H%M%S") + f"-P{pompe}"
 
@@ -254,9 +346,9 @@ def onglet_vente_rapide():
                 "carburant_id": c["id"],
                 "pompe": pompe,
                 "litres": round(litres, 2),
-                "montant": round(montant, 2),
-                "billet_recu": billet,
-                "monnaie_rendue": round(monnaie, 2),
+                "montant": round(montant_kmf, 2),
+                "billet_recu": round(billet_kmf, 2),
+                "monnaie_rendue": round(monnaie_kmf, 2),
                 "numero_ticket": num,
                 "matricule": matricule if matricule else None,
                 "nom_client": nom_client if nom_client else None,
@@ -271,10 +363,19 @@ def onglet_vente_rapide():
                 f"Carburant : {choix}",
                 f"Litres    : {litres:.2f} L",
                 f"Prix/L    : {prix:.0f} F",
-                f"Montant   : {montant:,.0f} F",
-                f"Billet    : {billet:,.0f} F",
-                f"Monnaie   : {monnaie:,.0f} F",
+                f"Montant   : {montant_kmf:,.0f} F",
             ]
+            if not devise_billet.startswith("KMF"):
+                lignes.append(f"Billet    : {formater_montant(billet, devise_billet)} (soit {billet_kmf:,.0f} F)")
+            else:
+                lignes.append(f"Billet    : {billet_kmf:,.0f} F")
+
+            if not data["devise_monnaie"].startswith("KMF"):
+                monnaie_affichee = convertir_depuis_kmf(monnaie_kmf, data["devise_monnaie"])
+                lignes.append(f"Monnaie   : {formater_montant(monnaie_affichee, data['devise_monnaie'])}")
+            else:
+                lignes.append(f"Monnaie   : {monnaie_kmf:,.0f} F")
+
             if matricule:
                 lignes.append(f"Matricule : {matricule}")
             if nom_client:
@@ -282,18 +383,17 @@ def onglet_vente_rapide():
             lignes.append(f"Ticket n° : {num}")
             lignes.append("=============================")
 
-            data["ticket"] = {
-                "numero": num,
-                "texte": "\n".join(lignes),
-            }
+            data["ticket"] = {"numero": num, "texte": "\n".join(lignes)}
             st.balloons()
             st.rerun()
 
         except Exception as e:
             st.error(f"Erreur lors de l'enregistrement : {e}")
 
-        
 
+# ============================================================
+# Onglet 2 — Facture multi-lignes
+# ============================================================
 def onglet_facture_multi():
     st.subheader("🧾 Facture multi-lignes")
     st.caption("Utilisez ce formulaire pour les clients qui achètent "
@@ -482,6 +582,9 @@ def onglet_facture_multi():
                 st.error(f"Erreur lors de l'enregistrement : {e}")
 
 
+# ============================================================
+# Fonction principale
+# ============================================================
 def afficher():
     st.header("⛽ Espace Pompiste")
 
@@ -490,4 +593,4 @@ def afficher():
     with tab1:
         onglet_vente_rapide()
     with tab2:
-        onglet_facture_multi()    
+        onglet_facture_multi()

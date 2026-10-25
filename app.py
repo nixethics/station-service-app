@@ -2,17 +2,24 @@ import streamlit as st
 
 st.set_page_config(page_title="Station-Service", layout="wide")
 
-import auth
+# Initialise le cookie manager AVANT tout
+from cookies_helper import get_cookie_manager
+get_cookie_manager()
 
-# === Écran de connexion ===
+import auth
+from utils import get_carburants, get_prix_au
+from datetime import date as _date
+
+# === Écran de connexion (une seule fois) ===
 utilisateur = auth.ecran_connexion()
 
 if not utilisateur:
     st.stop()
 
-# === Infos utilisateur ===
+# === À partir d'ici, l'utilisateur est connecté ===
 role = utilisateur["role"]
 nom = utilisateur["nom"]
+
 st.sidebar.title("⛽ Station-Service")
 st.sidebar.markdown(f"**{nom}**")
 st.sidebar.caption(f"Rôle : {role}")
@@ -20,19 +27,21 @@ st.sidebar.caption(f"Rôle : {role}")
 # === Affichage des prix actuels ===
 st.sidebar.markdown("---")
 st.sidebar.markdown("**💵 Prix actuels**")
-from utils import get_carburants, get_prix_au
-from datetime import date as _date
 for c in get_carburants():
     prix = get_prix_au(c["id"], _date.today())
     st.sidebar.markdown(f"**{c['nom']}** : {prix:,.0f} F/L")
 
 st.sidebar.markdown("---")
+
 # === Vues accessibles selon le rôle ===
 VUES_AUTORISEES = {
-    "admin":      ["💵 Prix carburants", "📝 Comptable", "📊 Gérant",
-                   "⛽ Pompiste", "📨 Secrétaire", "⚙️ Admin"],
-    "gerant":     ["💵 Prix carburants", "📊 Gérant"],
-    "comptable":  ["💵 Prix carburants", "📝 Comptable", "📊 Gérant"],
+    "admin":      ["💵 Prix carburants", "🏦 Remboursements", "👥 Employés",
+                   "📝 Comptable", "📊 Gérant", "⛽ Pompiste", "📨 Secrétaire",
+                   "⚙️ Admin"],
+    "gerant":     ["💵 Prix carburants", "🏦 Remboursements", "👥 Employés",
+                   "📊 Gérant"],
+    "comptable":  ["💵 Prix carburants", "🏦 Remboursements", "👥 Employés",
+                   "📝 Comptable", "📊 Gérant"],
     "pompiste":   ["⛽ Pompiste", "📨 Secrétaire"],
     "secretaire": ["📨 Secrétaire"],
 }
@@ -40,7 +49,7 @@ VUES_AUTORISEES = {
 vues = VUES_AUTORISEES.get(role, [])
 
 if not vues:
-    st.error("Aucune vue accessible pour votre rôle. Contactez l'administrateur.")
+    st.error("Aucune vue accessible pour votre rôle.")
     st.stop()
 
 page = st.sidebar.radio("Navigation", vues)
@@ -56,9 +65,15 @@ import vue_pompiste
 import vue_secretaire
 import vue_admin
 import vue_prix
+import vue_remboursement
+import vue_employes
 
 if page == "💵 Prix carburants":
     vue_prix.afficher()
+elif page == "🏦 Remboursements":
+    vue_remboursement.afficher()
+elif page == "👥 Employés":
+    vue_employes.afficher()
 elif page == "📝 Comptable":
     vue_comptable.afficher()
 elif page == "📊 Gérant":

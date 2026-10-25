@@ -3,209 +3,336 @@ import pandas as pd
 from datetime import date, timedelta
 from utils import conn
 
+def get_initiales():
+    u = st.session_state.get("utilisateur", {})
+    nom = u.get("nom", "Inconnu") if u else "Inconnu"
+    return "".join([p[0] for p in nom.split()]).upper()[:3]
 
 # ============================================================
-# Onglet 1 — Stats Pompistes
+# FONCTION UTILITAIRE : CALCUL DU BILAN POUR UNE PÉRIODE
 # ============================================================
-def onglet_pompiste():
-    st.subheader("🕒 Ventes en temps réel (pompistes)")
+def calculer_bilan_periode(debut, fin):
+    jours_periode = (fin - debut).days + 1
+    if jours_periode <= 0: return {}
 
+    # 1. RECETTES
+    res_v = conn.table("mouvements_journaliers").select("recette").gte("date", debut.isoformat()).lte("date", fin.isoformat()).execute()
+    recettes = sum(float(r["recette"]) for r in res_v.data) if res_v.data else 0
+
+    # 1.5 ACHATS DE CARBURANT
+    res_a = conn.table("achats").select("montant").eq("type_operation", "reception").gte("date", debut.isoformat()).lte("date", fin.isoformat()).execute()
+    total_achats = sum(float(a["montant"]) for a in res_a.data) if res_a.data else 0
+
+    # 2. CHARGES SAISIES (Fixes et Variables)
+    res_c = conn.table("charges").select("*").lte("date_debut", fin.isoformat()).execute()
+    total_fixes_manuelles = 0
+    total_vars = 0
+    
+    for c in res_c.data:
+        if c["type"] == "fixe":
+            if "salaire" in c["libelle"].lower(): continue
+            if c.get("date_fin") is None or c["date_fin"] >= debut.isoformat():
+                total_fixes_manuelles += float(c["montant"])
+        elif c["type"] == "variable":
+            if debut.isoformat() <= c["date_debut"] <= fin.isoformat():
+                total_vars += float(c["montant"])
+
+    # 3. SALAIRES (Uniquement s'il y a des émargements)
+    jours_ouvres = sum(1 for d in (debut + timedelta(days=i) for i in range(jours_periode)) if d.weekday() < 5)
+    
+    res_em_check = (conn.table("emargements").select("id").gte("date", debut.isoformat()).lte("date", fin.isoformat()).limit(1).execute())
+
+    total_salaires = 0
+    if res_em_check.data:
+        res_emp = conn.table("employes").select("*").eq("actif", True).execute()
+        res_em = conn.table("emargements").select("*").gte("date", debut.isoformat()).lte("date", fin.isoformat()).execute()
+        
+        for emp in res_emp.data:
+            em_emp = [e for e in (res_em.data or []) if e["employe_id"] == emp["id"]]
+            jc = sum(1 for e in em_emp if e["type_journee"] == "journee")
+            dj = sum(1 for e in em_emp if e["type_journee"] == "demi")
+            total_jours = jc + (dj * 0.5)
+            
+            salaire_base = float(emp["salaire_base"])
+            if emp.get("salaire_complet_valide"):
+                salaire_prorata = salaire_base
+            else:
+                salaire_prorata = salaire_base * (total_jours / jours_ouvres) if jours_ouvres > 0 else 0
+            total_salaires += salaire_prorata
+
+    # 4. MOUVEMENTS EMPLOYÉS (Primes, Avances, Pénalités)
+    res_mvt = conn.table("mouvements_employes").select("type, montant").gte("date", debut.isoformat()).lte("date", fin.isoformat()).execute()
+    total_avances = sum(float(m["montant"]) for m in (res_mvt.data or []) if m["type"] == "avance")
+    total_primes = sum(float(m["montant"]) for m in (res_mvt.data or []) if m["type"] == "prime")
+    total_penalites = sum(float(m["montant"]) for m in (res_mvt.data or []) if m["type"] == "penalite")
+
+    # 5. REMBOURSEMENTS
+    res_cred = conn.table("credits").select("mensualite").execute()
+    total_mensualites = sum(float(c["mensualite"]) for c in res_cred.data) if res_cred.data else 0
+    
+    import calendar
+    jours_dans_le_mois = calendar.monthrange(fin.year, fin.month)[1]
+    total_remboursements = total_mensualites * (jours_periode / jours_dans_le_mois)
+
+    # CALCUL FINAL
+    depenses_fixes = total_fixes_manuelles + total_salaires + total_remboursements + total_primes - total_avances - total_penalites
+    depenses_totales = total_achats + depenses_fixes + total_vars
+    benefice = recettes - depenses_totales
+
+    return {
+        "recettes": recettes, "depenses_totales": depenses_totales,
+        "depenses_fixes": depenses_fixes, "depenses_vars": total_vars,
+        "benefice": benefice, "salaires": total_salaires,
+        "remboursements": total_remboursements
+    }
+
+    
+# ============================================================
+# ONGLET 1 — SYNTHÈSE (DASHBOARD)
+# ============================================================
+def onglet_synthese():
+    st.subheader("🏠 Tableau de bord - Synthèse")
+    st.caption("Vue d'ensemble des performances de la station.")
+
+    today = date.today()
+    debut_mois_actuel = today.replace(day=1)
+    
+    fin_mois_precedent = debut_mois_actuel - timedelta(days=1)
+    debut_mois_precedent = fin_mois_precedent.replace(day=1)
+
+    bilan_actuel = calculer_bilan_periode(debut_mois_actuel, today)
+    bilan_precedent = calculer_bilan_periode(debut_mois_precedent, fin_mois_precedent)
+
+    st.markdown("### 💰 Finances")
+    c1, c2, c3, c4 = st.columns(4)
+    c1.metric("Bénéfice (Mois en cours)", f"{bilan_actuel.get('benefice', 0):,.0f} F")
+    
+    delta_benef = bilan_actuel.get('benefice', 0) - bilan_precedent.get('benefice', 0)
+    c2.metric("Bénéfice (Mois passé)", f"{bilan_precedent.get('benefice', 0):,.0f} F", 
+              delta=f"{delta_benef:,.0f} F vs passé", delta_color="normal")
+    
+    deficit_passe = bilan_precedent.get('benefice', 0) if bilan_precedent.get('benefice', 0) < 0 else 0
+    c3.metric("Déficit (Mois passé)", f"{deficit_passe:,.0f} F", delta_color="inverse")
+    
+    c4.metric("Recettes (Mois en cours)", f"{bilan_actuel.get('recettes', 0):,.0f} F")
+
+    st.markdown("---")
+
+    st.markdown("### ⚠️ Alertes Opérationnelles")
+    
+    res_emp = conn.table("employes").select("id").eq("actif", True).execute()
+    nb_employes = len(res_emp.data) if res_emp.data else 0
+    
+    res_em = conn.table("emargements").select("employe_id").gte("date", debut_mois_actuel.isoformat()).lte("date", today.isoformat()).execute()
+    
+    jours_ouvres = sum(1 for d in (debut_mois_actuel + timedelta(days=i) for i in range((today - debut_mois_actuel).days + 1)) if d.weekday() < 5)
+    presences_theoriques = nb_employes * jours_ouvres
+    presences_reelles = len(res_em.data) if res_em.data else 0
+    absences = presences_theoriques - presences_reelles
+
+    res_cuves = conn.table("mouvements_journaliers").select("date, perte").gte("date", debut_mois_actuel.isoformat()).lte("date", today.isoformat()).execute()
+    pertes_data = [c for c in (res_cuves.data or []) if c.get("perte") is not None and c["perte"] < 0]
+    nb_erreurs_cuves = len(pertes_data)
+    total_litres_perdus = sum(abs(float(c["perte"])) for c in pertes_data)
+
+    c1, c2, c3 = st.columns(3)
+    c1.metric("Absences (Mois en cours)", f"{absences} jours-homme")
+    c2.metric("Erreurs de Cuves", f"{nb_erreurs_cuves} cas")
+    c3.metric("Litres Perdus", f"{total_litres_perdus:,.0f} L")
+
+    st.markdown("---")
+
+    st.markdown("### 📈 Évolution sur 6 mois")
+    
+    labels = []
+    recettes_hist = []
+    depenses_hist = []
+    
+    for i in range(5, -1, -1):
+        m = today.month - i
+        y = today.year
+        while m <= 0:
+            m += 12
+            y -= 1
+        d_debut = date(y, m, 1)
+        if m == 12: d_fin = date(y+1, 1, 1) - timedelta(days=1)
+        else: d_fin = date(y, m+1, 1) - timedelta(days=1)
+        
+        if d_fin > today: d_fin = today
+        
+        b = calculer_bilan_periode(d_debut, d_fin)
+        labels.append(d_debut.strftime("%b %y"))
+        recettes_hist.append(b.get("recettes", 0))
+        depenses_hist.append(b.get("depenses_totales", 0))
+
+    df_chart = pd.DataFrame({
+        "Recettes": recettes_hist,
+        "Dépenses": depenses_hist
+    }, index=labels)
+    
+    st.bar_chart(df_chart)
+
+
+# ============================================================
+# ONGLET 2 — VENTES & ANALYSES
+# ============================================================
+def onglet_ventes():
+    st.subheader("📊 Ventes & Analyses")
     col1, col2 = st.columns(2)
-    with col1:
-        debut = st.date_input("Du", value=date.today() - timedelta(days=7),
-                              key="pomp_debut")
-    with col2:
-        fin = st.date_input("Au", value=date.today(), key="pomp_fin")
+    with col1: debut = st.date_input("Du", value=date.today() - timedelta(days=7), key="pomp_debut")
+    with col2: fin = st.date_input("Au", value=date.today(), key="pomp_fin")
 
-    result = (conn.table("ventes_pompe")
-              .select("*")
+    result = (conn.table("ventes_pompe").select("*")
               .gte("horodatage", f"{debut.isoformat()}T00:00:00")
               .lte("horodatage", f"{fin.isoformat()}T23:59:59")
-              .order("horodatage", desc=True)
               .execute())
 
     if not result.data:
-        st.info("Aucune vente pompiste sur cette période.")
+        st.info("Aucune vente sur cette période.")
         return
 
     df = pd.DataFrame(result.data)
     df["horodatage"] = pd.to_datetime(df["horodatage"])
     df["jour"] = df["horodatage"].dt.date
-
-    c1, c2, c3, c4 = st.columns(4)
-    c1.metric("Nb ventes", len(df))
-    c2.metric("Litres vendus", f"{df['litres'].sum():,.0f} L")
-    c3.metric("Recette attendue", f"{df['montant'].sum():,.0f} F")
-    c4.metric("Monnaie rendue", f"{df['monnaie_rendue'].sum():,.0f} F")
-
-    if "graph_pompiste" not in st.session_state:
-        st.session_state.graph_pompiste = "Courbe (évolution)"
-
-    graph_type = st.selectbox(
-        "Type de graphique",
-        ["Courbe (évolution)", "Barres (par jour)", "Camembert (répartition)"],
-        key="graph_pompiste",
-    )
-
-    par_jour = df.groupby("jour").agg(
-        ventes=("id", "count"),
-        litres=("litres", "sum"),
-        recette=("montant", "sum"),
-    ).reset_index()
-
-    carburants = {c["id"]: c["nom"] for c in
-                  conn.table("carburants").select("id,nom").execute().data}
+    carburants = {c["id"]: c["nom"] for c in conn.table("carburants").select("id,nom").execute().data}
     df["carburant"] = df["carburant_id"].map(carburants)
 
-    if graph_type == "Courbe (évolution)":
-        st.caption("Évolution journalière des litres et de la recette")
-        st.line_chart(par_jour.set_index("jour")[["litres", "recette"]])
-    elif graph_type == "Barres (par jour)":
-        st.caption("Répartition journalière (barres)")
-        st.bar_chart(par_jour.set_index("jour")[["litres", "recette"]])
-    else:
-        st.caption("Répartition par carburant")
-        rep = df.groupby("carburant")["montant"].sum()
-        st.bar_chart(rep)
+    c1, c2, c3 = st.columns(3)
+    c1.metric("Litres vendus", f"{df['litres'].sum():,.0f} L")
+    c2.metric("Chiffre d'affaires", f"{df['montant'].sum():,.0f} F")
+    c3.metric("Nb Transactions", len(df))
+
+    par_jour = df.groupby("jour").agg(litres=("litres", "sum"), recette=("montant", "sum")).reset_index()
+    st.line_chart(par_jour.set_index("jour")[["litres", "recette"]])
 
     st.markdown("**Détail par carburant**")
-    par_carb = df.groupby("carburant").agg(
-        nb_ventes=("id", "count"),
-        litres=("litres", "sum"),
-        recette=("montant", "sum"),
-    )
-    st.dataframe(par_carb, use_container_width=True)
+    st.dataframe(df.groupby("carburant").agg(nb_ventes=("id", "count"), litres=("litres", "sum"), recette=("montant", "sum")), use_container_width=True)
 
     st.markdown("**Détail par pompe**")
     if "pompe" in df.columns and df["pompe"].notna().any():
         df["pompe"] = df["pompe"].fillna(0).astype(int)
-        par_pompe = df.groupby("pompe").agg(
-            nb_ventes=("id", "count"),
-            litres=("litres", "sum"),
-            recette=("montant", "sum"),
-        )
-        st.dataframe(par_pompe, use_container_width=True)
-
-    st.markdown("**Dernières ventes**")
-    st.dataframe(
-        df[["horodatage", "pompe", "carburant", "litres",
-            "montant", "monnaie_rendue", "matricule", "nom_client",
-            "envoye"]],
-        use_container_width=True,
-        height=300,
-    )
+        st.dataframe(df.groupby("pompe").agg(nb_ventes=("id", "count"), litres=("litres", "sum"), recette=("montant", "sum")), use_container_width=True)
 
 
 # ============================================================
-# Onglet 2 — Stats Comptable
+# ONGLET 3 — BILANS VALIDÉS
 # ============================================================
-def onglet_comptable():
-    st.subheader("📒 Statistiques Comptable")
+def onglet_bilans():
+    st.subheader("⚖️ Historique des Bilans")
+    res_b = conn.table("bilans_mensuels").select("*").order("date_generation", desc=True).execute()
+    
+    if not res_b.data:
+        st.info("Aucun bilan validé pour l'instant.")
+        return
+        
+    for b in res_b.data:
+        with st.expander(f"Bilan de {b['mois']} (généré le {b['date_generation'][:10]}) - Par {b.get('saisi_par', '?')}"):
+            c1, c2, c3 = st.columns(3)
+            c1.metric("Recettes", f"{b['total_recettes']:,.0f} F")
+            c2.metric("Dépenses", f"{b['total_charges_fixes'] + b['total_charges_variables'] + b['total_salaires'] + b['total_remboursements']:,.0f} F")
+            
+            if b['benefice_net'] >= 0:
+                c3.metric("Bénéfice", f"{b['benefice_net']:,.0f} F")
+            else:
+                c3.metric("Perte", f"{b['benefice_net']:,.0f} F")
+            st.json(b["details_json"])
 
-    col1, col2 = st.columns(2)
-    with col1:
-        debut = st.date_input("Du", value=date.today() - timedelta(days=30),
-                              key="compt_debut")
-    with col2:
-        fin = st.date_input("Au", value=date.today(), key="compt_fin")
 
-    result = (conn.table("mouvements_journaliers")
-              .select("*")
-              .gte("date", debut.isoformat())
-              .lte("date", fin.isoformat())
-              .order("date")
-              .execute())
+# ============================================================
+# ONGLET 4 — CHARGES
+# ============================================================
+def onglet_charges():
+    st.subheader("💰 Analyse des Charges")
+    
+    mois = st.date_input("Mois", value=date.today(), key="gerant_charges_mois")
+    debut = mois.replace(day=1)
+    fin = (debut + timedelta(days=32)).replace(day=1) - timedelta(days=1)
 
-    if not result.data:
-        st.info("Aucune donnée comptable sur cette période.")
+    res = conn.table("charges").select("*").lte("date_debut", fin.isoformat()).execute()
+    
+    if not res.data:
+        st.info("Aucune charge enregistrée pour ce mois.")
         return
 
-    df = pd.DataFrame(result.data)
-    carburants = {c["id"]: c["nom"] for c in
-                  conn.table("carburants").select("id,nom").execute().data}
-    df["carburant"] = df["carburant_id"].map(carburants)
+    charges_fixes = []
+    charges_vars = []
 
-    recette_attendue = df["recette"].sum()
-    montant_reel = df["montant_reel_recu"].fillna(0).sum() if "montant_reel_recu" in df else 0
-    ecart = montant_reel - recette_attendue
+    for c in res.data:
+        if c.get("date_fin") is None or c["date_fin"] >= debut.isoformat():
+            if c["type"] == "fixe":
+                charges_fixes.append(c)
+            elif c["type"] == "variable" and debut.isoformat() <= c["date_debut"] <= fin.isoformat():
+                charges_vars.append(c)
 
-    c1, c2, c3, c4 = st.columns(4)
-    c1.metric("Recette attendue", f"{recette_attendue:,.0f} F")
-    c2.metric("Montant réel reçu", f"{montant_reel:,.0f} F")
-    c3.metric("Écart caisse", f"{ecart:,.0f} F")
-    pertes = df[df["perte"] < 0] if "perte" in df else pd.DataFrame()
-    c4.metric("Jours avec perte", len(pertes))
+    c1, c2 = st.columns(2)
+    c1.metric("Total Charges Fixes", f"{sum(float(c['montant']) for c in charges_fixes):,.0f} F")
+    c2.metric("Total Charges Variables", f"{sum(float(c['montant']) for c in charges_vars):,.0f} F")
 
-    if "graph_comptable" not in st.session_state:
-        st.session_state.graph_comptable = "Courbe (évolution)"
+    if charges_fixes:
+        st.markdown("#### 🔒 Détail des charges fixes")
+        df_f = pd.DataFrame(charges_fixes)[["libelle", "montant", "date_debut", "date_fin"]]
+        st.dataframe(df_f.rename(columns={"libelle": "Libellé", "montant": "Montant (F)", "date_debut": "Début", "date_fin": "Fin"}), use_container_width=True, hide_index=True)
 
-    graph_type = st.selectbox(
-        "Type de graphique",
-        ["Courbe (évolution)", "Barres (par jour)",
-         "Histogramme (par carburant)", "Camembert (répartition)"],
-        key="graph_comptable",
-    )
-
-    par_jour = df.groupby("date").agg(
-        recette=("recette", "sum"),
-        ventes=("ventes", "sum"),
-    ).reset_index()
-    par_jour["date"] = pd.to_datetime(par_jour["date"])
-
-    par_carb = df.groupby("carburant").agg(
-        recette=("recette", "sum"),
-        ventes=("ventes", "sum"),
-    ).reset_index()
-
-    if graph_type == "Courbe (évolution)":
-        st.line_chart(par_jour.set_index("date")[["recette", "ventes"]])
-    elif graph_type == "Barres (par jour)":
-        st.bar_chart(par_jour.set_index("date")[["recette", "ventes"]])
-    elif graph_type == "Histogramme (par carburant)":
-        st.bar_chart(par_carb.set_index("carburant")[["recette"]])
-    else:
-        rep = par_carb.set_index("carburant")["recette"]
-        st.bar_chart(rep)
-
-    st.markdown("**Détail journalier**")
-    st.dataframe(
-        df[["date", "carburant", "stock_debut", "entrees", "ventes",
-            "stock_fin", "prix_vente", "recette",
-            "montant_reel_recu", "perte"]],
-        use_container_width=True,
-    )
+    if charges_vars:
+        st.markdown("#### 🔄 Détail des charges variables")
+        df_v = pd.DataFrame(charges_vars)[["libelle", "montant", "date_debut"]]
+        st.dataframe(df_v.rename(columns={"libelle": "Libellé", "montant": "Montant (F)", "date_debut": "Date"}), use_container_width=True, hide_index=True)
 
 
 # ============================================================
-# Onglet 3 — Comparatif
+# ONGLET 5 — EMPLOYÉS
+# ============================================================
+def onglet_employes():
+    st.subheader("👥 Suivi des Employés")
+    
+    today = date.today()
+    debut_mois = today.replace(day=1)
+    
+    res_emp = conn.table("employes").select("*").eq("actif", True).execute()
+    res_em = conn.table("emargements").select("*").gte("date", debut_mois.isoformat()).lte("date", today.isoformat()).execute()
+    
+    if not res_emp.data:
+        st.info("Aucun employé actif.")
+        return
+
+    st.markdown("### Absences (Mois en cours)")
+    
+    lignes = []
+    for emp in res_emp.data:
+        em_emp = [e for e in (res_em.data or []) if e["employe_id"] == emp["id"]]
+        jc = sum(1 for e in em_emp if e["type_journee"] == "journee")
+        dj = sum(1 for e in em_emp if e["type_journee"] == "demi")
+        total_jours = jc + (dj * 0.5)
+        
+        jours_ouvres = sum(1 for d in (debut_mois + timedelta(days=i) for i in range((today - debut_mois).days + 1)) if d.weekday() < 5)
+        absences = jours_ouvres - total_jours
+        
+        lignes.append({
+            "Employé": emp["nom"],
+            "Salaire Base": emp["salaire_base"],
+            "Présences": total_jours,
+            "Absences": absences,
+            "Salaire complet coché": emp.get("salaire_complet_valide", False)
+        })
+        
+    df = pd.DataFrame(lignes)
+    st.dataframe(df, use_container_width=True, hide_index=True)
+
+
+# ============================================================
+# ONGLET 6 — COMPARATIF
 # ============================================================
 def onglet_comparatif():
     st.subheader("🔍 Comparatif Pompistes vs Comptable")
-
     col1, col2 = st.columns(2)
-    with col1:
-        debut = st.date_input("Du", value=date.today() - timedelta(days=7),
-                              key="comp_debut")
-    with col2:
-        fin = st.date_input("Au", value=date.today(), key="comp_fin")
+    with col1: debut = st.date_input("Du", value=date.today() - timedelta(days=7), key="comp_debut")
+    with col2: fin = st.date_input("Au", value=date.today(), key="comp_fin")
 
-    res_p = (conn.table("ventes_pompe")
-             .select("*")
-             .gte("horodatage", f"{debut.isoformat()}T00:00:00")
-             .lte("horodatage", f"{fin.isoformat()}T23:59:59")
-             .execute())
+    res_p = conn.table("ventes_pompe").select("*").gte("horodatage", f"{debut.isoformat()}T00:00:00").lte("horodatage", f"{fin.isoformat()}T23:59:59").execute()
     df_p = pd.DataFrame(res_p.data) if res_p.data else pd.DataFrame()
 
-    res_c = (conn.table("mouvements_journaliers")
-             .select("*")
-             .gte("date", debut.isoformat())
-             .lte("date", fin.isoformat())
-             .execute())
+    res_c = conn.table("mouvements_journaliers").select("*").gte("date", debut.isoformat()).lte("date", fin.isoformat()).execute()
     df_c = pd.DataFrame(res_c.data) if res_c.data else pd.DataFrame()
-
-    if df_p.empty and df_c.empty:
-        st.warning("Aucune donnée sur cette période.")
-        return
 
     litres_pompiste = df_p["litres"].sum() if not df_p.empty else 0
     recette_pompiste = df_p["montant"].sum() if not df_p.empty else 0
@@ -226,321 +353,31 @@ def onglet_comparatif():
 
     if not df_p.empty and not df_c.empty:
         df_p["jour"] = pd.to_datetime(df_p["horodatage"]).dt.date
-        par_jour_p = df_p.groupby("jour").agg(
-            litres_pompiste=("litres", "sum"),
-            recette_pompiste=("montant", "sum"),
-        ).reset_index()
+        par_jour_p = df_p.groupby("jour").agg(litres_pompiste=("litres", "sum"), recette_pompiste=("montant", "sum")).reset_index()
         df_c["jour"] = pd.to_datetime(df_c["date"]).dt.date
-        par_jour_c = df_c.groupby("jour").agg(
-            litres_comptable=("ventes", "sum"),
-            recette_comptable=("recette", "sum"),
-        ).reset_index()
-
+        par_jour_c = df_c.groupby("jour").agg(litres_comptable=("ventes", "sum"), recette_comptable=("recette", "sum")).reset_index()
         merge = pd.merge(par_jour_p, par_jour_c, on="jour", how="outer").fillna(0)
-        merge["ecart_litres"] = merge["litres_comptable"] - merge["litres_pompiste"]
-        merge["ecart_recette"] = merge["recette_comptable"] - merge["recette_pompiste"]
-        merge = merge.sort_values("jour", ascending=False)
-
         st.dataframe(merge, use_container_width=True)
 
 
 # ============================================================
-# Onglet 4 — Totaux mensuels
+# FONCTION PRINCIPALE
 # ============================================================
-def onglet_totaux_mensuels():
-    st.subheader("📅 Totaux mensuels")
-
-    mois_options = []
-    today = date.today()
-    for i in range(12):
-        m = today.month - i
-        y = today.year
-        while m <= 0:
-            m += 12
-            y -= 1
-        mois_options.append(date(y, m, 1))
-
-    mois = st.selectbox(
-        "Mois",
-        mois_options,
-        format_func=lambda d: d.strftime("%B %Y"),
-        key="mois_gerant",
-    )
-
-    debut_mois = mois
-    if mois.month == 12:
-        fin_mois = date(mois.year + 1, 1, 1) - timedelta(days=1)
-    else:
-        fin_mois = date(mois.year, mois.month + 1, 1) - timedelta(days=1)
-
-    res_p = (conn.table("ventes_pompe")
-             .select("*")
-             .gte("horodatage", f"{debut_mois.isoformat()}T00:00:00")
-             .lte("horodatage", f"{fin_mois.isoformat()}T23:59:59")
-             .execute())
-    df_p = pd.DataFrame(res_p.data) if res_p.data else pd.DataFrame()
-
-    res_c = (conn.table("mouvements_journaliers")
-             .select("*")
-             .gte("date", debut_mois.isoformat())
-             .lte("date", fin_mois.isoformat())
-             .execute())
-    df_c = pd.DataFrame(res_c.data) if res_c.data else pd.DataFrame()
-
-    carburants = {c["id"]: c["nom"] for c in
-                  conn.table("carburants").select("id,nom").execute().data}
-
-    st.markdown("### Par carburant")
-
-    if not df_c.empty:
-        df_c["carburant"] = df_c["carburant_id"].map(carburants)
-        comp_recap = df_c.groupby("carburant").agg(
-            litres=("ventes", "sum"),
-            recette=("recette", "sum"),
-        ).reset_index()
-        comp_recap["source"] = "Comptable"
-
-        if not df_p.empty:
-            df_p["carburant"] = df_p["carburant_id"].map(carburants)
-            pomp_recap = df_p.groupby("carburant").agg(
-                litres=("litres", "sum"),
-                recette=("montant", "sum"),
-            ).reset_index()
-            pomp_recap["source"] = "Pompiste"
-
-            fusion = pd.concat([comp_recap, pomp_recap])
-        else:
-            fusion = comp_recap
-
-        st.dataframe(fusion, use_container_width=True)
-
-        total_litres = fusion["litres"].sum()
-        total_recette = fusion["recette"].sum()
-        c1, c2 = st.columns(2)
-        c1.metric("Total litres", f"{total_litres:,.0f} L")
-        c2.metric("Total recettes", f"{total_recette:,.0f} F")
-
-        pivot = fusion.pivot_table(
-            index="carburant", columns="source",
-            values="recette", aggfunc="sum"
-        ).fillna(0)
-        st.bar_chart(pivot)
-    else:
-        st.info("Aucune donnée pour ce mois.")
-
-
-# ============================================================
-# Fonction principale
-# ============================================================
-
-
-def onglet_charges():
-    st.subheader("💰 Charges du mois (lecture seule)")
-
-    mois_options = []
-    today = date.today()
-    for i in range(12):
-        m = today.month - i
-        y = today.year
-        while m <= 0:
-            m += 12
-            y -= 1
-        mois_options.append(date(y, m, 1))
-
-    mois = st.selectbox(
-        "Mois",
-        mois_options,
-        format_func=lambda d: d.strftime("%B %Y"),
-        key="mois_charges_gerant",
-    )
-    mois_iso = mois.isoformat()
-
-    result = (conn.table("charges")
-              .select("*")
-              .eq("mois", mois_iso)
-              .order("type")
-              .order("libelle")
-              .execute())
-
-    if not result.data:
-        st.info("Aucune charge pour ce mois.")
-        return
-
-    df = pd.DataFrame(result.data)
-    fixes = df[df["type"] == "fixe"]
-    variables = df[df["type"] == "variable"]
-
-    st.markdown("#### 🔒 Charges fixes")
-    if fixes.empty:
-        st.caption("Aucune")
-    else:
-        st.dataframe(fixes[["libelle", "montant"]],
-                     use_container_width=True, hide_index=True)
-        st.markdown(f"**Sous-total : {fixes['montant'].sum():,.0f} F**")
-
-    st.markdown("#### 🔄 Charges variables")
-    if variables.empty:
-        st.caption("Aucune")
-    else:
-        st.dataframe(variables[["libelle", "montant"]],
-                     use_container_width=True, hide_index=True)
-        st.markdown(f"**Sous-total : {variables['montant'].sum():,.0f} F**")
-
-    total = df["montant"].sum()
-    st.markdown(f"## Total général : {total:,.0f} F")
-
-    # === Comparaison avec recettes ===
-    res_m = (conn.table("mouvements_journaliers")
-             .select("recette")
-             .gte("date", mois_iso)
-             .lte("date", (mois.replace(day=1) + timedelta(days=32)).replace(day=1).isoformat())
-             .execute())
-    recette = sum(r["recette"] for r in res_m.data) if res_m.data else 0
-
-    col1, col2, col3 = st.columns(3)
-    col1.metric("Recettes du mois", f"{recette:,.0f} F")
-    col2.metric("Charges", f"{total:,.0f} F")
-    marge = recette - total
-    col3.metric("Marge" if marge >= 0 else "Déficit", f"{marge:,.0f} F")
-
-    # Graphique
-    categories = df.groupby("type")["montant"].sum()
-    st.bar_chart(categories)
-
-def onglet_benefice():
-    st.subheader("💹 Bénéfice")
-    st.caption("Comparaison entre les recettes (ventes) et les coûts d'achat "
-               "du mois choisi.")
-
-    mois_options = []
-    today = date.today()
-    for i in range(12):
-        m = today.month - i
-        y = today.year
-        while m <= 0:
-            m += 12
-            y -= 1
-        mois_options.append(date(y, m, 1))
-
-    mois = st.selectbox(
-        "Mois",
-        mois_options,
-        format_func=lambda d: d.strftime("%B %Y"),
-        key="mois_benefice_gerant",
-    )
-    mois_iso = mois.isoformat()
-    if mois.month == 12:
-        mois_fin = date(mois.year + 1, 1, 1) - timedelta(days=1)
-    else:
-        mois_fin = date(mois.year, mois.month + 1, 1) - timedelta(days=1)
-
-    carburants = {c["id"]: c["nom"] for c in
-                  conn.table("carburants").select("id,nom").execute().data}
-
-    # === VENTES ===
-    res_v = (conn.table("mouvements_journaliers")
-             .select("*")
-             .gte("date", mois_iso)
-             .lte("date", mois_fin.isoformat())
-             .execute())
-    df_v = pd.DataFrame(res_v.data) if res_v.data else pd.DataFrame()
-
-    # === ACHATS ===
-    res_a = (conn.table("achats")
-             .select("*")
-             .eq("type_operation", "reception")
-             .gte("date", mois_iso)
-             .lte("date", mois_fin.isoformat())
-             .execute())
-    df_a = pd.DataFrame(res_a.data) if res_a.data else pd.DataFrame()
-
-    # Ajouter colonne carburant
-    if not df_v.empty:
-        df_v["carburant"] = df_v["carburant_id"].map(carburants)
-    if not df_a.empty:
-        df_a["carburant"] = df_a["carburant_id"].map(carburants)
-
-    # === Indicateurs globaux ===
-    recette_totale = df_v["recette"].sum() if not df_v.empty else 0
-    achats_total = df_a["montant"].sum() if not df_a.empty else 0
-    benefice = recette_totale - achats_total
-
-    col1, col2, col3 = st.columns(3)
-    col1.metric("Recettes (ventes)", f"{recette_totale:,.0f} F")
-    col2.metric("Achats (coût carburant)", f"{achats_total:,.0f} F")
-    if benefice >= 0:
-        col3.metric("💰 Bénéfice brut", f"{benefice:,.0f} F")
-    else:
-        col3.metric("⚠️ Perte", f"{benefice:,.0f} F")
-
-    # === Détail par carburant ===
-    st.markdown("### Détail par carburant")
-
-    if not df_v.empty or not df_a.empty:
-        if not df_v.empty:
-            recap_v = df_v.groupby("carburant").agg(
-                litres_vendus=("ventes", "sum"),
-                recette=("recette", "sum"),
-            )
-        else:
-            recap_v = pd.DataFrame(columns=["litres_vendus", "recette"])
-
-        if not df_a.empty:
-            recap_a = df_a.groupby("carburant").agg(
-                litres_achetes=("quantite", "sum"),
-                cout_achat=("montant", "sum"),
-            )
-        else:
-            recap_a = pd.DataFrame(columns=["litres_achetes", "cout_achat"])
-
-        recap = recap_v.join(recap_a, how="outer").fillna(0)
-        if "recette" in recap.columns and "cout_achat" in recap.columns:
-            recap["marge"] = recap["recette"] - recap["cout_achat"]
-            recap["marge_pct"] = (recap["marge"] / recap["recette"].replace(0, 1) * 100).round(1)
-        st.dataframe(recap, use_container_width=True)
-
-        if not recap.empty and "recette" in recap.columns and "cout_achat" in recap.columns:
-            chart_data = recap[["recette", "cout_achat", "marge"]]
-            st.bar_chart(chart_data)
-    else:
-        st.info("Aucune donnée pour ce mois.")
-
-    # === Détail des réceptions ===
-    if not df_a.empty:
-        st.markdown("### Détail des réceptions")
-        cols_ok = [c for c in ["date", "carburant", "quantite",
-                                "prix_unitaire", "montant", "fournisseur"]
-                   if c in df_a.columns]
-        st.dataframe(df_a[cols_ok], use_container_width=True)
-
-    # === Détail des ventes ===
-    if not df_v.empty:
-        st.markdown("### Détail des ventes")
-        cols_ok = [c for c in ["date", "carburant", "ventes",
-                                "prix_vente", "recette"]
-                   if c in df_v.columns]
-        st.dataframe(df_v[cols_ok], use_container_width=True)
-
 def afficher():
     st.header("📊 Tableau de bord (Gérant)")
 
     tab1, tab2, tab3, tab4, tab5, tab6 = st.tabs([
-        "🕒 Stats Pompistes",
-        "📒 Stats Comptable",
-        "🔍 Comparatif",
-        "📅 Totaux mensuels",
+        "🏠 Synthèse",
+        "📊 Ventes & Analyses",
+        "⚖️ Bilans Validés",
         "💰 Charges",
-        "💹 Bénéfice",
+        "👥 Employés",
+        "🔍 Comparatif",
     ])
-    with tab1:
-        onglet_pompiste()
-    with tab2:
-        onglet_comptable()
-    with tab3:
-        onglet_comparatif()
-    with tab4:
-        onglet_totaux_mensuels()
-    with tab5:
-        onglet_charges()
-    with tab6:
-        onglet_benefice()
+    
+    with tab1: onglet_synthese()
+    with tab2: onglet_ventes()
+    with tab3: onglet_bilans()
+    with tab4: onglet_charges()
+    with tab5: onglet_employes()
+    with tab6: onglet_comparatif()

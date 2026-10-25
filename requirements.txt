@@ -4,3 +4,4 @@ pandas
 fpdf2
 bcrypt
 openpyxl
+extra-streamlit-components

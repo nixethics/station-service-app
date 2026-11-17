@@ -38,7 +38,7 @@ VUES_AUTORISEES = {
     "admin":      ["💵 Prix carburants", "🏦 Remboursements", "👥 Employés",
                    "📝 Comptable", "📊 Gérant", "⛽ Pompiste", "📨 Secrétaire",
                    "⚙️ Admin"],
-    "gerant":     ["💵 Prix carburants", "🏦 Remboursements", "👥 Employés",
+    "gerant":     ["💵 Prix carburants", "🏦 Remboursements", "👥 Employés","📝 Comptable",
                    "📊 Gérant"],
     "comptable":  ["💵 Prix carburants", "🏦 Remboursements", "👥 Employés",
                    "📝 Comptable", "📊 Gérant"],

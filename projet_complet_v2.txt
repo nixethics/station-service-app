@@ -1,0 +1,3582 @@
+
+=============== FICHIER: ./vue_employes.py ===============
+import streamlit as st
+import pandas as pd
+from datetime import date, timedelta
+from utils import conn, log_audit
+
+def get_initiales():
+    u = st.session_state.get("utilisateur", {})
+    nom = u.get("nom", "Inconnu") if u else "Inconnu"
+    return "".join([p[0] for p in nom.split()]).upper()[:3]
+
+def get_employes():
+    res = conn.table("employes").select("*").eq("actif", True).order("nom").execute()
+    return res.data or []
+
+# ============================================================
+# Onglet 1 — Émargement
+# ============================================================
+def onglet_emargement():
+    st.subheader("📋 Émargement du jour")
+    jour = st.date_input("Date", value=date.today(), key="em_jour")
+    employes = get_employes()
+    
+    res_existant = conn.table("emargements").select("*").eq("date", jour.isoformat()).execute()
+    existants = {e["employe_id"]: e["type_journee"] for e in (res_existant.data or [])}
+
+    saisies = []
+    for emp in employes:
+        col1, col2 = st.columns([2, 3])
+        with col1:
+            st.write(f"**{emp['nom']}**")
+        with col2:
+            options = ["Présent (journée)", "Présent (demi-journée)", "Absent"]
+            mapping = {"Présent (journée)": "journee", "Présent (demi-journée)": "demi", "Absent": None}
+            index_defaut = 0
+            if emp["id"] in existants:
+                if existants[emp["id"]] == "demi": index_defaut = 1
+                elif existants[emp["id"]] is None: index_defaut = 2
+            
+            choix = st.radio(f"Statut {emp['nom']}", options, index=index_defaut, horizontal=True, key=f"em_{emp['id']}", label_visibility="collapsed")
+            saisies.append({"employe_id": emp["id"], "type_journee": mapping[choix]})
+
+    if st.button("💾 Enregistrer l'émargement", type="primary", use_container_width=True):
+        conn.table("emargements").delete().eq("date", jour.isoformat()).execute()
+        for s in saisies:
+            if s["type_journee"] is not None:
+                conn.table("emargements").insert({
+                    "employe_id": s["employe_id"], "date": jour.isoformat(),
+                    "type_journee": s["type_journee"], "saisi_par": get_initiales()
+                }).execute()
+        st.success("Émargement enregistré ✅")
+        st.balloons()
+
+# ============================================================
+# Onglet 2 — Mouvements (Avances, Primes, Pénalités)
+# ============================================================
+def onglet_mouvements():
+    st.subheader("💰 Avances, Primes & Pénalités")
+    employes = get_employes()
+    noms = [e["nom"] for e in employes]
+
+    with st.form("form_mouvement"):
+        c1, c2, c3, c4 = st.columns([2, 1.5, 1.5, 1.5])
+        emp_nom = c1.selectbox("Employé", noms, key="mvt_emp")
+        date_mvt = c2.date_input("Date", value=date.today(), key="mvt_date")
+        type_mvt = c3.selectbox("Type", ["Avance sur salaire", "Prime / Bonus", "Pénalité"], key="mvt_type")
+        montant = c4.number_input("Montant (F)", min_value=0.0, step=1000.0, key="mvt_montant")
+        
+        motif = st.text_input("Motif / Raison", key="mvt_motif")
+        
+        if st.form_submit_button("💾 Enregistrer", use_container_width=True) and montant > 0 and motif:
+            emp = next(e for e in employes if e["nom"] == emp_nom)
+            type_db = "avance" if "Avance" in type_mvt else ("prime" if "Prime" in type_mvt else "penalite")
+            conn.table("mouvements_employes").insert({
+                "employe_id": emp["id"], "date": date_mvt.isoformat(),
+                "type": type_db, "montant": montant, "motif": motif, "saisi_par": get_initiales()
+            }).execute()
+            st.success("Mouvement enregistré ✅")
+            st.rerun()
+
+    st.markdown("---")
+    st.markdown("### 📋 Historique du mois en cours")
+    debut_mois = date.today().replace(day=1)
+    res = conn.table("mouvements_employes").select("*").gte("date", debut_mois.isoformat()).order("date", desc=True).execute()
+    
+    if res.data:
+        df = pd.DataFrame(res.data)
+        df["Employé"] = df["employe_id"].map({e["id"]: e["nom"] for e in employes})
+        df["Type"] = df["type"].map({"avance": "Avance", "prime": "Prime", "penalite": "Pénalité"})
+        st.dataframe(df[["date", "Employé", "Type", "montant", "motif"]].rename(columns={"date": "Date", "montant": "Montant (F)"}), use_container_width=True, hide_index=True)
+
+# ============================================================
+# Onglet 3 — Récapitulatif / Charge Salariale
+# ============================================================
+def onglet_recap_mois():
+    st.subheader("💵 Charge Salariale du mois")
+    
+    mois = st.date_input("Mois", value=date.today(), key="recap_mois")
+    debut = mois.replace(day=1)
+    fin = (debut + timedelta(days=32)).replace(day=1) - timedelta(days=1)
+    
+    employes = get_employes()
+    if not employes: return
+
+    # Calcul des jours ouvrés
+    jours_ouvres = sum(1 for d in (debut + timedelta(days=i) for i in range((fin - debut).days + 1)) if d.weekday() < 5)
+    
+    res_em = conn.table("emargements").select("*").gte("date", debut.isoformat()).lte("date", fin.isoformat()).execute()
+    res_mvt = conn.table("mouvements_employes").select("*").gte("date", debut.isoformat()).lte("date", fin.isoformat()).execute()
+    mvt_data = res_mvt.data or []
+
+    lignes = []
+    total_a_payer = 0
+
+    for emp in employes:
+        # Jours travaillés
+        em_emp = [e for e in (res_em.data or []) if e["employe_id"] == emp["id"]]
+        jc = sum(1 for e in em_emp if e["type_journee"] == "journee")
+        dj = sum(1 for e in em_emp if e["type_journee"] == "demi")
+        total_jours = jc + (dj * 0.5)
+        
+        # Salaire prorata (sauf si salaire complet coché)
+        salaire_base = float(emp["salaire_base"])
+        if emp.get("salaire_complet_valide"):
+            salaire_prorata = salaire_base
+        else:
+            salaire_prorata = salaire_base * (total_jours / jours_ouvres) if jours_ouvres > 0 else 0
+
+        # Mouvements
+        mvt_emp = [m for m in mvt_data if m["employe_id"] == emp["id"]]
+        avances = sum(float(m["montant"]) for m in mvt_emp if m["type"] == "avance")
+        primes = sum(float(m["montant"]) for m in mvt_emp if m["type"] == "prime")
+        penalites = sum(float(m["montant"]) for m in mvt_emp if m["type"] == "penalite")
+
+        net = salaire_prorata + primes - avances - penalites
+        total_a_payer += net
+
+        lignes.append({
+            "Employé": emp["nom"],
+            "Salaire de base": salaire_base,
+            "Jours": total_jours,
+            "Prorata": round(salaire_prorata, 0),
+            "Primes": primes,
+            "Avances": avances,
+            "Pénalités": penalites,
+            "Net à payer": round(net, 0),
+            "Salaire complet validé": emp.get("salaire_complet_valide", False),
+            "id": emp["id"]
+        })
+
+    st.info(f"**Somme totale à verser pour le mois : {total_a_payer:,.0f} F**")
+
+    df = pd.DataFrame(lignes)
+    
+    # Affichage avec case à cocher
+    st.markdown("Cochez la case pour valider le salaire complet (sans prorata) :")
+    for i, row in df.iterrows():
+        c1, c2, c3, c4, c5, c6, c7, c8 = st.columns([1.5, 1.5, 1, 1, 1, 1, 1, 1.5])
+        c1.write(f"**{row['Employé']}**")
+        c2.write(f"Base: {row['Salaire de base']:,.0f} F")
+        c3.write(f"Jours: {row['Jours']}")
+        c4.write(f"Prorata: {row['Prorata']:,.0f} F")
+        c5.write(f"Primes: +{row['Primes']:,.0f} F")
+        c6.write(f"Avances: -{row['Avances']:,.0f} F")
+        c7.write(f"Pénalités: -{row['Pénalités']:,.0f} F")
+        c8.write(f"**Net: {row['Net à payer']:,.0f} F**")
+        
+        # Case à cocher
+        if st.checkbox("Salaire complet validé", value=row["Salaire complet validé"], key=f"chk_{row['id']}"):
+            if not row["Salaire complet validé"]:
+                conn.table("employes").update({"salaire_complet_valide": True}).eq("id", row["id"]).execute()
+                st.rerun()
+        else:
+            if row["Salaire complet validé"]:
+                conn.table("employes").update({"salaire_complet_valide": False}).eq("id", row["id"]).execute()
+                st.rerun()
+        st.markdown("---")
+
+# ============================================================
+# Fonction principale
+# ============================================================
+def afficher():
+    st.header("👥 Espace Employés")
+    tab1, tab2, tab3 = st.tabs(["📋 Émargement", "💰 Mouvements (Avances/Primes)", "💵 Charge Salariale"])
+    with tab1: onglet_emargement()
+    with tab2: onglet_mouvements()
+    with tab3: onglet_recap_mois()
+=============== FICHIER: ./auth.py ===============
+import streamlit as st
+import bcrypt
+from utils import conn
+from cookies_helper import (
+    get_user_email_from_anywhere,
+    save_user_email,
+    clear_user_email,
+)
+
+
+def verifier_identifiants(email: str, mot_de_passe: str):
+    result = (conn.table("utilisateurs")
+              .select("*")
+              .eq("email", email.strip().lower())
+              .eq("actif", True)
+              .execute())
+
+    if not result.data:
+        return None
+
+    utilisateur = result.data[0]
+    hash_stocke_str = utilisateur.get("mot_de_passe_hash")
+
+    if not hash_stocke_str:
+        return None
+
+    try:
+        if bcrypt.checkpw(mot_de_passe.encode("utf-8"), hash_stocke_str.encode("utf-8")):
+            return utilisateur
+    except Exception:
+        return None
+
+    return None
+
+
+def ecran_connexion():
+    """Affiche le formulaire de connexion. Retourne l'utilisateur si connecté."""
+    # Si déjà connecté dans la session
+    if "utilisateur" in st.session_state and st.session_state.utilisateur:
+        return st.session_state.utilisateur
+
+    # --- RESTAURATION AUTOMATIQUE ---
+    saved_email = get_user_email_from_anywhere()
+    if saved_email:
+        res = (conn.table("utilisateurs")
+               .select("*")
+               .eq("email", saved_email)
+               .eq("actif", True)
+               .execute())
+        if res.data:
+            st.session_state.utilisateur = res.data[0]
+            return st.session_state.utilisateur
+
+    # --- FORMULAIRE DE CONNEXION ---
+    st.markdown(
+        """
+        <div style='text-align: center; padding: 40px 0 20px 0;'>
+            <h1>⛽ Station-Service</h1>
+            <p style='color: #888;'>Connectez-vous pour accéder à l'application</p>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+
+    col1, col2, col3 = st.columns([1, 1, 1])
+    with col2:
+        with st.form("form_connexion"):
+            email = st.text_input("Email", placeholder="nom@station.com")
+            mot_de_passe = st.text_input("Mot de passe", type="password")
+            submit = st.form_submit_button("Se connecter", use_container_width=True)
+
+            if submit:
+                if not email or not mot_de_passe:
+                    st.error("Veuillez remplir tous les champs.")
+                else:
+                    utilisateur = verifier_identifiants(email, mot_de_passe)
+                    if utilisateur:
+                        st.session_state.utilisateur = utilisateur
+                        save_user_email(utilisateur["email"])
+                        st.rerun()
+                    else:
+                        st.error("❌ Email ou mot de passe incorrect.")
+
+    return None
+
+
+def deconnexion():
+    if "utilisateur" in st.session_state:
+        del st.session_state.utilisateur
+    clear_user_email()
+    st.rerun()
+
+
+def utilisateur_actuel():
+    return st.session_state.get("utilisateur")
+
+
+def role_actuel():
+    u = utilisateur_actuel()
+    return u["role"] if u else None
+=============== FICHIER: ./vue_comptable.py ===============
+import streamlit as st
+import pandas as pd
+from datetime import date, timedelta, datetime
+import uuid
+import calendar
+import io
+from PIL import Image
+from utils import (
+    get_stock_fin_veille,
+    get_prix_au,
+    get_carburants,
+    sauvegarder_mouvement,
+    log_audit,
+    conn,
+)
+
+
+def get_initiales():
+    u = st.session_state.get("utilisateur", {})
+    nom = u.get("nom", "Inconnu") if u else "Inconnu"
+    return "".join([p[0] for p in nom.split()]).upper()[:3]
+
+
+def compress_image(file, max_size=(1200, 1200), quality=75):
+    """Compresse une image pour économiser l'espace de stockage"""
+    try:
+        img = Image.open(file)
+        img.thumbnail(max_size, Image.Resampling.LANCZOS)
+        buffer = io.BytesIO()
+        img.convert('RGB').save(buffer, format='JPEG', quality=quality)
+        return buffer.getvalue()
+    except Exception:
+        return file.read()
+
+
+# ============================================================
+# Onglet 1 — Saisie du jour
+# ============================================================
+def onglet_saisie_jour():
+    st.subheader("Saisie du jour")
+    jour = st.date_input("Date", value=date.today(), key="saisie_jour")
+    initiales = get_initiales()
+    carburants = get_carburants()
+    saisies = []
+
+    for c in carburants:
+        st.markdown(f"### {c['nom']}")
+        stock_debut = get_stock_fin_veille(c["id"], jour)
+        prix = get_prix_au(c["id"], jour)
+        st.caption(f"Stock début (reprise veille) : {stock_debut:.0f} L  |  Prix du jour : {prix:.0f} F/L")
+
+        col1, col2, col3 = st.columns(3)
+        with col1:
+            entrees = st.number_input(f"Entrées {c['nom']} (L)", min_value=0.0, step=1.0, key=f"e_{c['id']}")
+        with col2:
+            ventes = st.number_input(f"Ventes {c['nom']} (L)", min_value=0.0, step=1.0, key=f"v_{c['id']}")
+        with col3:
+            jauge = st.number_input(f"Jauge réelle {c['nom']} (L)", min_value=0.0, step=1.0, key=f"j_{c['id']}")
+
+        stock_fin = stock_debut + entrees - ventes
+        recette_attendue = ventes * prix
+        perte = (jauge - stock_fin) if jauge > 0 else None
+
+        st.markdown("**Recette**")
+        col_a, col_b = st.columns(2)
+        with col_a:
+            st.metric("Recette attendue", f"{recette_attendue:,.0f} F")
+        with col_b:
+            montant_reel = st.number_input(f"Montant réel reçu ({c['nom']})", min_value=0.0, step=100.0, key=f"mr_{c['id']}")
+
+        if montant_reel > 0:
+            ecart = montant_reel - recette_attendue
+            if abs(ecart) < 1:
+                st.success(f"✅ Caisse conforme")
+            elif ecart < 0:
+                st.error(f"⚠️ Manque en caisse : {ecart:,.0f} F")
+            else:
+                st.warning(f"⚠️ Excédent : +{ecart:,.0f} F")
+
+        c1, c2, c3 = st.columns(3)
+        c1.metric("Stock fin", f"{stock_fin:.0f} L")
+        c2.metric("Recette attendue", f"{recette_attendue:,.0f} F")
+        if perte is not None:
+            if perte < 0:
+                c3.error(f"⚠️ Perte : {perte:.0f} L")
+            else:
+                c3.success(f"Écart : +{perte:.0f} L")
+
+        saisies.append({
+            "carburant_id": c["id"], "stock_debut": stock_debut, "entrees": entrees,
+            "ventes": ventes, "stock_fin": stock_fin, "prix_vente": prix,
+            "recette": recette_attendue, "jauge_reelle": jauge if jauge > 0 else None,
+            "perte": perte, "montant_reel_recu": montant_reel if montant_reel > 0 else None,
+            "saisi_par": initiales,
+        })
+
+    if st.button("💾 Enregistrer le jour", type="primary", key="btn_saisie"):
+        for s in saisies:
+            s["date"] = jour.isoformat()
+            sauvegarder_mouvement(s)
+        st.success("Journée enregistrée ✅")
+        st.balloons()
+
+
+# ============================================================
+# Onglet 2 — Totaux mensuels
+# ============================================================
+def onglet_totaux_mensuels():
+    st.subheader("📅 Totaux mensuels")
+    mois_options = []
+    today = date.today()
+    for i in range(12):
+        m = today.month - i
+        y = today.year
+        while m <= 0:
+            m += 12
+            y -= 1
+        mois_options.append(date(y, m, 1))
+
+    mois = st.selectbox("Mois", mois_options, format_func=lambda d: d.strftime("%B %Y"), key="mois_totaux")
+    mois_iso = mois.isoformat()
+    if mois.month == 12:
+        fin_mois = date(mois.year + 1, 1, 1) - timedelta(days=1)
+    else:
+        fin_mois = date(mois.year, mois.month + 1, 1) - timedelta(days=1)
+
+    df_c = pd.DataFrame(conn.table("mouvements_journaliers").select("*").gte("date", mois_iso).lte("date", fin_mois.isoformat()).execute().data)
+    carburants = {c["id"]: c["nom"] for c in get_carburants()}
+
+    if not df_c.empty:
+        df_c["carburant"] = df_c["carburant_id"].map(carburants)
+        recap = df_c.groupby("carburant").agg(litres=("ventes", "sum"), recette=("recette", "sum"), reel=("montant_reel_recu", lambda x: x.fillna(0).sum()))
+        recap["ecart_caisse"] = recap["reel"] - recap["recette"]
+        st.dataframe(recap, use_container_width=True)
+        c1, c2, c3 = st.columns(3)
+        c1.metric("Litres", f"{recap['litres'].sum():,.0f} L")
+        c2.metric("Recette attendue", f"{recap['recette'].sum():,.0f} F")
+        c3.metric("Recette réelle", f"{recap['reel'].sum():,.0f} F")
+
+
+# ============================================================
+# Onglet 3 — Charges
+# ============================================================
+def onglet_charges():
+    st.subheader("💰 Gestion des Charges")
+
+    if "edit_charge_id" not in st.session_state:
+        st.session_state.edit_charge_id = None
+
+    tab_fixes, tab_variables, tab_salaires = st.tabs([
+        "🔒 Charges Fixes",
+        "🔄 Charges Variables",
+        "💼 Charge Salariale"
+    ])
+
+    def afficher_liste_existante(type_charge):
+        res = conn.table("charges").select("*").eq("type", type_charge).order("date_debut", desc=True).execute()
+        if not res.data:
+            st.info(f"Aucune charge {type_charge} enregistrée.")
+            return
+        for c in res.data:
+            if st.session_state.edit_charge_id == c["id"]:
+                with st.form(f"edit_form_{c['id']}"):
+                    st.markdown(f"**Modifier : {c['libelle']}**")
+                    col1, col2, col3, col4 = st.columns([2, 1.5, 1.5, 1.5])
+                    new_lib = col1.text_input("Libellé", value=c["libelle"], key=f"el_{c['id']}")
+                    new_mont = col2.number_input("Montant", value=float(c["montant"]), min_value=0.0, key=f"em_{c['id']}")
+                    new_dd = col3.date_input("Début", value=pd.to_datetime(c["date_debut"]).date(), key=f"edd_{c['id']}")
+                    date_fin_val = pd.to_datetime(c["date_fin"]).date() if c.get("date_fin") else None
+                    new_df = col4.date_input("Fin (optionnel)", value=date_fin_val, key=f"edf_{c['id']}")
+
+                    col_save, col_cancel = st.columns(2)
+                    if col_save.form_submit_button("💾 Enregistrer", use_container_width=True):
+                        conn.table("charges").update({
+                            "libelle": new_lib, "montant": new_mont,
+                            "date_debut": new_dd.isoformat(),
+                            "date_fin": new_df.isoformat() if new_df else None,
+                        }).eq("id", c["id"]).execute()
+                        st.session_state.edit_charge_id = None
+                        st.success("Modifié ✅")
+                        st.rerun()
+                    if col_cancel.form_submit_button("❌ Annuler", use_container_width=True):
+                        st.session_state.edit_charge_id = None
+                        st.rerun()
+            else:
+                col1, col2, col3, col4, col5, col6 = st.columns([2, 1.5, 1.5, 1.5, 0.5, 0.5])
+                col1.write(f"**{c['libelle']}**")
+                col2.write(f"{float(c['montant']):,.0f} F")
+                col3.write(str(c["date_debut"]))
+                col4.write(str(c["date_fin"]) if c.get("date_fin") else "Permanent")
+                if col5.button("✏️", key=f"btn_edit_{c['id']}"):
+                    st.session_state.edit_charge_id = c["id"]
+                    st.rerun()
+                if col6.button("🗑️", key=f"btn_del_{c['id']}"):
+                    conn.table("charges").delete().eq("id", c["id"]).execute()
+                    st.success("Supprimé ✅")
+                    st.rerun()
+
+    with tab_fixes:
+        if "fixes_lignes" not in st.session_state:
+            st.session_state.fixes_lignes = []
+
+        st.markdown("### ➕ Ajouter des charges fixes")
+        for i, ligne in enumerate(st.session_state.fixes_lignes):
+            with st.container(border=True):
+                c1, c2, c3, c4, c5 = st.columns([2, 1.5, 1.5, 1.5, 0.5])
+                ligne["libelle"] = c1.text_input("Libellé", value=ligne.get("libelle", ""), key=f"flib_{i}")
+                ligne["montant"] = c2.number_input("Montant (F)", min_value=0.0, step=1000.0, value=ligne.get("montant", 0.0), key=f"fmont_{i}")
+                ligne["date_debut"] = c3.date_input("Début", value=ligne.get("date_debut", date.today()), key=f"fdd_{i}")
+                ligne["date_fin"] = c4.date_input("Fin (ou laisser vide)", value=ligne.get("date_fin", None), key=f"fdf_{i}")
+                if c5.button("🗑️", key=f"fdel_{i}"):
+                    st.session_state.fixes_lignes.pop(i)
+                    st.rerun()
+
+        col_add, col_save = st.columns(2)
+        with col_add:
+            if st.button("➕ Ajouter une ligne fixe", use_container_width=True, key="add_fixe"):
+                st.session_state.fixes_lignes.append({"libelle": "", "montant": 0.0, "date_debut": date.today(), "date_fin": None})
+                st.rerun()
+        with col_save:
+            if st.button("💾 Enregistrer les fixes", type="primary", use_container_width=True, key="save_fixe",
+                         disabled=len(st.session_state.fixes_lignes) == 0):
+                succes = 0
+                for l in st.session_state.fixes_lignes:
+                    if l["libelle"] and l["montant"] > 0:
+                        try:
+                            conn.table("charges").insert({
+                                "mois": l["date_debut"].replace(day=1).isoformat(),
+                                "type": "fixe", "libelle": l["libelle"], "montant": l["montant"],
+                                "date_debut": l["date_debut"].isoformat(),
+                                "date_fin": l["date_fin"].isoformat() if l["date_fin"] else None,
+                                "saisi_par": get_initiales()
+                            }).execute()
+                            succes += 1
+                        except Exception as e:
+                            st.error(f"Erreur : {e}")
+                if succes > 0:
+                    st.success(f"{succes} charge(s) ajoutée(s) ✅")
+                    st.session_state.fixes_lignes = []
+                    st.rerun()
+
+        st.markdown("---")
+        st.markdown("### 📋 Tableau des charges fixes")
+        afficher_liste_existante("fixe")
+
+    with tab_variables:
+        if "vars_lignes" not in st.session_state:
+            st.session_state.vars_lignes = []
+
+        st.markdown("### ➕ Ajouter des charges variables")
+        for i, ligne in enumerate(st.session_state.vars_lignes):
+            with st.container(border=True):
+                c1, c2, c3, c4 = st.columns([2, 1.5, 1.5, 0.5])
+                ligne["libelle"] = c1.text_input("Libellé", value=ligne.get("libelle", ""), key=f"vlib_{i}")
+                ligne["montant"] = c2.number_input("Montant (F)", min_value=0.0, step=1000.0, value=ligne.get("montant", 0.0), key=f"vmont_{i}")
+                ligne["date"] = c3.date_input("Date", value=ligne.get("date", date.today()), key=f"vdate_{i}")
+                if c4.button("🗑️", key=f"vdel_{i}"):
+                    st.session_state.vars_lignes.pop(i)
+                    st.rerun()
+
+        col_add, col_save = st.columns(2)
+        with col_add:
+            if st.button("➕ Ajouter une ligne variable", use_container_width=True, key="add_var"):
+                st.session_state.vars_lignes.append({"libelle": "", "montant": 0.0, "date": date.today()})
+                st.rerun()
+        with col_save:
+            if st.button("💾 Enregistrer les variables", type="primary", use_container_width=True, key="save_var",
+                         disabled=len(st.session_state.vars_lignes) == 0):
+                succes = 0
+                for l in st.session_state.vars_lignes:
+                    if l["libelle"] and l["montant"] > 0:
+                        try:
+                            conn.table("charges").insert({
+                                "mois": l["date"].replace(day=1).isoformat(),
+                                "type": "variable", "libelle": l["libelle"], "montant": l["montant"],
+                                "date_debut": l["date"].isoformat(), "date_fin": l["date"].isoformat(),
+                                "saisi_par": get_initiales()
+                            }).execute()
+                            succes += 1
+                        except Exception as e:
+                            st.error(f"Erreur : {e}")
+                if succes > 0:
+                    st.success(f"{succes} charge(s) ajoutée(s) ✅")
+                    st.session_state.vars_lignes = []
+                    st.rerun()
+
+        st.markdown("---")
+        st.markdown("### 📋 Tableau des charges variables")
+        afficher_liste_existante("variable")
+
+    with tab_salaires:
+        st.markdown("### 💼 Charge Salariale du mois")
+        mois = st.date_input("Mois concerné", value=date.today(), key="charge_mois")
+        debut = mois.replace(day=1)
+        fin = (debut + timedelta(days=32)).replace(day=1) - timedelta(days=1)
+
+        employes = conn.table("employes").select("*").eq("actif", True).execute().data
+        if not employes:
+            st.info("Aucun employé enregistré.")
+        else:
+            jours_ouvres = sum(1 for d in (debut + timedelta(days=i) for i in range((fin - debut).days + 1)) if d.weekday() < 5)
+            res_em = conn.table("emargements").select("*").gte("date", debut.isoformat()).lte("date", fin.isoformat()).execute()
+            res_mvt = conn.table("mouvements_employes").select("*").gte("date", debut.isoformat()).lte("date", fin.isoformat()).execute()
+
+            lignes = []
+            total_a_payer = 0
+            for emp in employes:
+                em_emp = [e for e in (res_em.data or []) if e["employe_id"] == emp["id"]]
+                jc = sum(1 for e in em_emp if e["type_journee"] == "journee")
+                dj = sum(1 for e in em_emp if e["type_journee"] == "demi")
+                total_jours = jc + (dj * 0.5)
+
+                salaire_base = float(emp["salaire_base"])
+                salaire_prorata = salaire_base if emp.get("salaire_complet_valide") else (salaire_base * (total_jours / jours_ouvres) if jours_ouvres > 0 else 0)
+
+                mvt_emp = [m for m in (res_mvt.data or []) if m["employe_id"] == emp["id"]]
+                avances = sum(float(m["montant"]) for m in mvt_emp if m["type"] == "avance")
+                primes = sum(float(m["montant"]) for m in mvt_emp if m["type"] == "prime")
+                penalites = sum(float(m["montant"]) for m in mvt_emp if m["type"] == "penalite")
+
+                net = salaire_prorata + primes - avances - penalites
+                total_a_payer += net
+                lignes.append({"Employé": emp["nom"], "Salaire de base": salaire_base, "Prorata": salaire_prorata, "Primes": primes, "Avances": avances, "Pénalités": penalites, "Net à payer": net})
+
+            st.info(f"**Total de la charge salariale pour le mois : {total_a_payer:,.0f} F**")
+            st.dataframe(pd.DataFrame(lignes), use_container_width=True, hide_index=True)
+
+
+# ============================================================
+# Onglet 4 — Réceptions / Commandes
+# ============================================================
+def onglet_receptions_commandes():
+    st.subheader("📦 Réceptions et Commandes")
+    carburants = get_carburants()
+    noms_carb = [c["nom"] for c in carburants]
+    initiales = get_initiales()
+    type_op = st.radio("Type d'opération", ["Réception (BL)", "Commande (BC)"], horizontal=True, key="type_op_global")
+
+    if "achats_lignes" not in st.session_state:
+        st.session_state.achats_lignes = []
+
+    for i, ligne in enumerate(st.session_state.achats_lignes):
+        with st.container(border=True):
+            col1, col2, col3, col4, col5, col6 = st.columns([2, 1.5, 1.5, 1.5, 1.5, 0.5])
+            with col1:
+                ligne["carburant"] = st.selectbox("Carburant", noms_carb, index=noms_carb.index(ligne.get("carburant", "Essence")), key=f"carb_{i}")
+            with col2:
+                ligne["date"] = st.date_input("Date", value=ligne.get("date", date.today()), key=f"date_{i}")
+            with col3:
+                ligne["numero"] = st.text_input("N° BL/BC", value=ligne.get("numero", ""), key=f"num_{i}")
+            with col4:
+                ligne["quantite"] = st.number_input("Qté (L)", min_value=0.0, step=1.0, value=ligne.get("quantite", 0.0), key=f"qte_{i}")
+            with col5:
+                ligne["prix_unitaire"] = st.number_input("Prix (F/L)", min_value=0.0, step=10.0, value=ligne.get("prix_unitaire", 0.0), key=f"prix_{i}")
+            with col6:
+                if st.button("🗑️", key=f"del_ligne_{i}"):
+                    st.session_state.achats_lignes.pop(i)
+                    st.rerun()
+
+            col_ch, col_doc = st.columns([2, 2])
+            with col_ch:
+                ligne["numero_cheque"] = st.text_input("N° chèque (opt)", value=ligne.get("numero_cheque", ""), key=f"cheque_{i}")
+            with col_doc:
+                ligne["document"] = st.file_uploader("Justificatif (PDF/JPG)", type=["pdf", "png", "jpg", "jpeg"], key=f"doc_{i}")
+
+    st.markdown("---")
+    col_add, col_save = st.columns(2)
+    with col_add:
+        if st.button("➕ Ajouter une ligne", use_container_width=True, key="add_ligne_achat"):
+            st.session_state.achats_lignes.append({"carburant": "Essence", "date": date.today(), "numero": "", "quantite": 0.0, "prix_unitaire": 0.0, "numero_cheque": "", "document": None})
+            st.rerun()
+    with col_save:
+        if st.button("💾 Enregistrer les lignes", type="primary", use_container_width=True, key="save_lignes_achat",
+                     disabled=len(st.session_state.achats_lignes) == 0):
+            succes = 0
+            for ligne in st.session_state.achats_lignes:
+                try:
+                    document_url = None
+                    if ligne.get("document"):
+                        file = ligne["document"]
+                        if file.type in ["image/jpeg", "image/png"]:
+                            file_bytes = compress_image(file)
+                            ext = "jpg"
+                        else:
+                            file_bytes = file.read()
+                            ext = file.name.split(".")[-1]
+                        file_name = f"achats/{datetime.now().strftime('%Y%m%d%H%M%S')}_{uuid.uuid4().hex[:8]}.{ext}"
+                        conn.storage.from_("justificatifs").upload(path=file_name, file=file_bytes)
+                        document_url = conn.storage.from_("justificatifs").get_public_url(file_name)
+
+                    c = next(x for x in carburants if x["nom"] == ligne["carburant"])
+                    data = {
+                        "date": ligne["date"].isoformat(), "carburant_id": c["id"],
+                        "quantite": ligne["quantite"] if "Réception" in type_op else 0,
+                        "quantite_commandee": ligne["quantite"] if "Commande" in type_op else None,
+                        "prix_unitaire": ligne["prix_unitaire"], "montant": ligne["quantite"] * ligne["prix_unitaire"],
+                        "numero_cheque": ligne["numero_cheque"] or None, "document_url": document_url,
+                        "type_operation": "reception" if "Réception" in type_op else "commande", "saisi_par": initiales,
+                    }
+                    if "Réception" in type_op:
+                        data["numero_bl"] = ligne["numero"] or None
+                    else:
+                        data["numero_bc"] = ligne["numero"] or None
+                    conn.table("achats").insert(data).execute()
+                    succes += 1
+                except Exception as e:
+                    st.error(f"Erreur : {e}")
+            if succes > 0:
+                st.success(f"{succes} ligne(s) enregistrée(s) ✅")
+                st.session_state.achats_lignes = []
+                st.rerun()
+
+
+# ============================================================
+# Onglet 5 — Bilan (3 sous-onglets)
+# ============================================================
+def onglet_bilan():
+    st.subheader("⚖️ Bilan Comptable")
+
+    tab_calcul, tab_journal, tab_achats = st.tabs([
+        "🧮 Calcul du Bilan",
+        "✍️ Saisie Journalière",
+        "📦 Bilan Réceptions/Commandes"
+    ])
+
+    # --- SOUS-ONGLET 1 : CALCUL DU BILAN ---
+    with tab_calcul:
+        mode = st.radio("Mode de génération", ["Mois entier", "Période personnalisée"],
+                        horizontal=True, key="bilan_mode")
+
+        if mode == "Mois entier":
+            mois = st.date_input("Sélectionnez le mois", value=date.today(), key="bilan_mois_entier")
+            debut = mois.replace(day=1)
+            if mois.month == 12:
+                fin_mois = date(mois.year + 1, 1, 1) - timedelta(days=1)
+            else:
+                fin_mois = date(mois.year, mois.month + 1, 1) - timedelta(days=1)
+            if fin_mois > date.today():
+                st.warning("⚠️ Mois non terminé. Données partielles jusqu'à aujourd'hui.")
+                fin = date.today()
+            else:
+                fin = fin_mois
+        else:
+            col1, col2 = st.columns(2)
+            with col1:
+                debut = st.date_input("Du", value=date.today().replace(day=1), key="bilan_debut")
+            with col2:
+                fin = st.date_input("Au", value=date.today(), key="bilan_fin")
+
+        if st.button("🧮 Générer le Bilan", type="primary", use_container_width=True, key="btn_generer_bilan"):
+            res_v = conn.table("mouvements_journaliers").select("recette").gte("date", debut.isoformat()).lte("date", fin.isoformat()).execute()
+            total_recettes = sum(float(r["recette"]) for r in res_v.data) if res_v.data else 0
+
+            res_a = conn.table("achats").select("montant").eq("type_operation", "reception").gte("date", debut.isoformat()).lte("date", fin.isoformat()).execute()
+            total_achats = sum(float(a["montant"]) for a in res_a.data) if res_a.data else 0
+
+            res_c = conn.table("charges").select("*").lte("date_debut", fin.isoformat()).execute()
+            charges_fixes_liste = []
+            charges_vars_liste = []
+            for c in res_c.data:
+                if c["type"] == "fixe":
+                    if "salaire" in c["libelle"].lower(): continue
+                    if c.get("date_fin") is None or c["date_fin"] >= debut.isoformat():
+                        charges_fixes_liste.append(c)
+                elif c["type"] == "variable":
+                    if debut.isoformat() <= c["date_debut"] <= fin.isoformat():
+                        charges_vars_liste.append(c)
+
+            total_charges_fixes_manuelles = sum(float(c["montant"]) for c in charges_fixes_liste)
+            total_charges_vars = sum(float(c["montant"]) for c in charges_vars_liste)
+
+            jours_ouvres = sum(1 for d in (debut + timedelta(days=i) for i in range((fin - debut).days + 1)) if d.weekday() < 5)
+            res_em_check = conn.table("emargements").select("id").gte("date", debut.isoformat()).lte("date", fin.isoformat()).limit(1).execute()
+
+            total_salaires = 0
+            detail_salaires = []
+            if res_em_check.data:
+                res_emp = conn.table("employes").select("*").eq("actif", True).execute()
+                res_em = conn.table("emargements").select("*").gte("date", debut.isoformat()).lte("date", fin.isoformat()).execute()
+                for emp in res_emp.data:
+                    em_emp = [e for e in res_em.data if e["employe_id"] == emp["id"]]
+                    jc = sum(1 for e in em_emp if e["type_journee"] == "journee")
+                    dj = sum(1 for e in em_emp if e["type_journee"] == "demi")
+                    total_jours = jc + (dj * 0.5)
+                    salaire_base = float(emp["salaire_base"])
+                    prorata = salaire_base if emp.get("salaire_complet_valide") else (salaire_base * (total_jours / jours_ouvres) if jours_ouvres > 0 else 0)
+                    if prorata > 0:
+                        detail_salaires.append({"nom": emp["nom"], "montant": prorata})
+                    total_salaires += prorata
+
+            res_mvt = conn.table("mouvements_employes").select("type, montant").gte("date", debut.isoformat()).lte("date", fin.isoformat()).execute()
+            total_avances = sum(float(m["montant"]) for m in (res_mvt.data or []) if m["type"] == "avance")
+            total_primes = sum(float(m["montant"]) for m in (res_mvt.data or []) if m["type"] == "prime")
+            total_penalites = sum(float(m["montant"]) for m in (res_mvt.data or []) if m["type"] == "penalite")
+
+            res_cred = conn.table("credits").select("nom_entite, mensualite").eq("archive", False).execute()
+            total_mensualites = sum(float(c["mensualite"]) for c in res_cred.data if c.get("mensualite")) if res_cred.data else 0
+            jours_dans_le_mois_fin = calendar.monthrange(fin.year, fin.month)[1]
+            jours_periode = (fin - debut).days + 1
+            ratio = jours_periode / jours_dans_le_mois_fin if jours_dans_le_mois_fin > 0 else 0
+            total_remboursements = total_mensualites * ratio
+
+            total_charges_fixes = total_charges_fixes_manuelles + total_salaires + total_remboursements + total_primes - total_avances - total_penalites
+            total_depenses = total_achats + total_charges_fixes + total_charges_vars
+            benefice_net = total_recettes - total_depenses
+
+            st.session_state.bilan_actuel = {
+                "debut": debut.isoformat(), "fin": fin.isoformat(),
+                "label": debut.strftime("%B %Y") if mode == "Mois entier" else f"{debut.strftime('%d/%m/%Y')} au {fin.strftime('%d/%m/%Y')}",
+                "recettes": total_recettes, "achats": total_achats,
+                "charges_fixes": total_charges_fixes, "charges_vars": total_charges_vars,
+                "salaires": total_salaires, "detail_salaires": detail_salaires,
+                "avances": total_avances, "primes": total_primes, "penalites": total_penalites,
+                "remboursements": total_remboursements, "benefice": benefice_net,
+                "total_depenses": total_depenses, "detail_fixes": charges_fixes_liste,
+                "detail_vars": charges_vars_liste, "detail_credits": res_cred.data, "ratio": ratio
+            }
+
+        if "bilan_actuel" in st.session_state:
+            b = st.session_state.bilan_actuel
+            st.markdown(f"### Résultats du Bilan : {b['label']}")
+            c1, c2, c3 = st.columns(3)
+            c1.metric("Recettes", f"{b['recettes']:,.0f} F")
+            c2.metric("Dépenses Totales", f"{b['total_depenses']:,.0f} F")
+            if b['benefice'] >= 0:
+                c3.metric("💰 Bénéfice Net", f"{b['benefice']:,.0f} F")
+            else:
+                c3.metric("⚠️ Perte Nette", f"{b['benefice']:,.0f} F")
+
+            st.markdown("---")
+            st.markdown("#### 1. Achats de Carburant")
+            st.write(f"- Total achats (Réceptions) : {b['achats']:,.0f} F")
+
+            st.markdown("#### 2. Charges Fixes")
+            for c in b["detail_fixes"]:
+                st.write(f"- {c['libelle']} : {float(c['montant']):,.0f} F")
+            for c in b["detail_credits"]:
+                if c.get("mensualite"):
+                    st.write(f"- Remboursement {c['nom_entite']} : {float(c['mensualite']) * b['ratio']:,.0f} F")
+            if b['detail_salaires']:
+                st.markdown(f"**- Salaires (Total : {b['salaires']:,.0f} F)**")
+                for s in b['detail_salaires']:
+                    st.write(f"  * {s['nom']} : {s['montant']:,.0f} F")
+            if b['primes'] > 0: st.write(f"- Primes : +{b['primes']:,.0f} F")
+            if b['avances'] > 0: st.write(f"- Avances : -{b['avances']:,.0f} F")
+            if b['penalites'] > 0: st.write(f"- Pénalités : -{b['penalites']:,.0f} F")
+            st.markdown(f"**Total Fixes : {b['charges_fixes']:,.0f} F**")
+
+            st.markdown("#### 3. Charges Variables")
+            if b['detail_vars']:
+                for c in b['detail_vars']:
+                    st.write(f"- {c['libelle']} : {float(c['montant']):,.0f} F")
+                st.markdown(f"**Total Variables : {b['charges_vars']:,.0f} F**")
+            else:
+                st.write("Aucune charge variable.")
+
+            st.markdown("---")
+            with st.form("form_valide_bilan"):
+                st.write("**Voulez-vous enregistrer ce bilan dans l'historique ?**")
+                confirmer = st.checkbox("Oui, je confirme.")
+                submit = st.form_submit_button("💾 Enregistrer le Bilan", type="primary", use_container_width=True)
+                if submit and confirmer:
+                    details = {
+                        "achats": b["achats"], "detail_fixes": b["detail_fixes"],
+                        "detail_credits": b["detail_credits"], "detail_salaires": b['detail_salaires'],
+                        "detail_vars": b["detail_vars"], "salaires": b['salaires'],
+                        "penalites": b['penalites'], "avances": b['avances'], "primes": b['primes'],
+                    }
+                    try:
+                        conn.table("bilans_mensuels").insert({
+                            "mois": b["label"], "total_recettes": b["recettes"],
+                            "total_charges_fixes": b["charges_fixes"], "total_charges_variables": b["charges_vars"],
+                            "total_salaires": b["salaires"], "total_remboursements": b["remboursements"],
+                            "total_penalites": b["penalites"], "benefice_net": b["benefice"],
+                            "details_json": details, "saisi_par": get_initiales()
+                        }).execute()
+                        st.success("Bilan enregistré ✅")
+                        del st.session_state.bilan_actuel
+                        st.rerun()
+                    except Exception as e:
+                        st.error(f"Erreur : {e}")
+
+    # --- SOUS-ONGLET 2 : SAISIE JOURNALIÈRE ---
+    with tab_journal:
+        st.markdown("### Détail des mouvements (Saisie Journalière)")
+        col1, col2 = st.columns(2)
+        with col1:
+            debut_j = st.date_input("Du", value=date.today().replace(day=1), key="j_debut")
+        with col2:
+            fin_j = st.date_input("Au", value=date.today(), key="j_fin")
+
+        res_m = conn.table("mouvements_journaliers").select("*").gte("date", debut_j.isoformat()).lte("date", fin_j.isoformat()).order("date").execute()
+        if res_m.data:
+            df = pd.DataFrame(res_m.data)
+            carburants = {c["id"]: c["nom"] for c in get_carburants()}
+            df["Carburant"] = df["carburant_id"].map(carburants)
+            df_affichage = df[["date", "Carburant", "stock_debut", "entrees", "ventes", "stock_fin", "prix_vente", "recette"]].rename(columns={
+                "date": "Date", "stock_debut": "Stock Début", "entrees": "Entrées",
+                "ventes": "Ventes (L)", "stock_fin": "Stock Fin", "prix_vente": "Prix/L", "recette": "Recette (F)"
+            })
+            st.dataframe(df_affichage, use_container_width=True, hide_index=True)
+            c1, c2, c3 = st.columns(3)
+            c1.metric("Total Litres Vendus", f"{df['ventes'].sum():,.0f} L")
+            c2.metric("Total Entrées", f"{df['entrees'].sum():,.0f} L")
+            c3.metric("Total Recettes", f"{df['recette'].sum():,.0f} F")
+        else:
+            st.info("Aucun mouvement pour cette période.")
+
+    # --- SOUS-ONGLET 3 : BILAN RÉCEPTIONS/COMMANDES ---
+    with tab_achats:
+        st.markdown("### Détail des Réceptions et Commandes")
+
+        col1, col2, col3, col4 = st.columns([1, 1, 1, 1.5])
+        with col1:
+            debut_ach = st.date_input("Du", value=date.today() - timedelta(days=90), key="a_debut")
+        with col2:
+            fin_ach = st.date_input("Au", value=date.today(), key="a_fin")
+        with col3:
+            filtre_type = st.selectbox("Type", ["Tous", "Réceptions", "Commandes"], key="a_filtre")
+        with col4:
+            recherche = st.text_input("🔍 Rechercher N° BL/BC",
+                                       key="a_search",
+                                       placeholder="Ex: BL215... ou BC121...")
+
+        res_ach = conn.table("achats").select("*").gte("date", debut_ach.isoformat()).lte("date", fin_ach.isoformat()).order("date", desc=True).execute()
+
+        if not res_ach.data:
+            st.info("Aucun achat sur cette période.")
+        else:
+            df_a = pd.DataFrame(res_ach.data)
+            carburants = {c["id"]: c["nom"] for c in get_carburants()}
+            df_a["Carburant"] = df_a["carburant_id"].map(carburants)
+            df_a["Type"] = df_a["type_operation"].map({"reception": "Réception", "commande": "Commande"})
+
+            if filtre_type == "Réceptions":
+                df_a = df_a[df_a["type_operation"] == "reception"]
+            elif filtre_type == "Commandes":
+                df_a = df_a[df_a["type_operation"] == "commande"]
+
+            if recherche and recherche.strip():
+                rech = recherche.strip().lower()
+                masque = pd.Series([False] * len(df_a), index=df_a.index)
+                if "numero_bl" in df_a.columns:
+                    masque = masque | df_a["numero_bl"].fillna("").str.lower().str.contains(rech, na=False)
+                if "numero_bc" in df_a.columns:
+                    masque = masque | df_a["numero_bc"].fillna("").str.lower().str.contains(rech, na=False)
+                df_a = df_a[masque]
+
+            if df_a.empty:
+                st.info("Aucun résultat pour cette recherche.")
+            else:
+                st.caption(f"**{len(df_a)} ligne(s) trouvée(s)**")
+
+                if "edit_achat_id" not in st.session_state:
+                    st.session_state.edit_achat_id = None
+
+                for _, a in df_a.iterrows():
+                    ligne_id = a["id"]
+                    deverrouillee = st.session_state.edit_achat_id == ligne_id
+
+                    num_bl = a.get("numero_bl") if pd.notna(a.get("numero_bl")) else "—"
+                    num_bc = a.get("numero_bc") if pd.notna(a.get("numero_bc")) else "—"
+
+                    if not deverrouillee:
+                        col1, col2, col3, col4, col5, col6, col7, col8, col9 = st.columns([1.2, 0.9, 1, 1.3, 1.3, 1.1, 1.1, 0.8, 0.5])
+                        col1.write(f"**{a['date']}**")
+                        col2.write(a["Type"])
+                        col3.write(a["Carburant"])
+                        col4.write(f"BL : {num_bl}")
+                        col5.write(f"BC : {num_bc}")
+                        col6.write(f"{float(a.get('quantite') or 0):,.0f} L")
+                        col7.write(f"{float(a.get('montant') or 0):,.0f} F")
+                        doc = a.get("document_url")
+                        if pd.notna(doc) and doc:
+                            col8.markdown(f'<a href="{doc}" target="_blank">📄</a>', unsafe_allow_html=True)
+                        else:
+                            col8.write("—")
+                        if col9.button("✏️", key=f"edit_a_{ligne_id}"):
+                            st.session_state.edit_achat_id = ligne_id
+                            st.rerun()
+                        st.markdown("---")
+                    else:
+                        with st.form(f"form_edit_achat_{ligne_id}"):
+                            st.markdown(f"**Modifier l'achat du {a['date']}**")
+                            cc1, cc2, cc3 = st.columns(3)
+                            new_date = cc1.date_input("Date", value=pd.to_datetime(a["date"]).date(), key=f"a_date_{ligne_id}")
+                            new_qte = cc2.number_input("Quantité (L)", value=float(a.get("quantite") or 0), min_value=0.0, key=f"a_qte_{ligne_id}")
+                            new_prix = cc3.number_input("Prix unitaire (F/L)", value=float(a.get("prix_unitaire") or 0), min_value=0.0, key=f"a_prix_{ligne_id}")
+
+                            cc4, cc5 = st.columns(2)
+                            new_bl = cc4.text_input("N° BL", value=str(a.get("numero_bl") or ""), key=f"a_bl_{ligne_id}")
+                            new_bc = cc5.text_input("N° BC", value=str(a.get("numero_bc") or ""), key=f"a_bc_{ligne_id}")
+
+                            cc6, cc7 = st.columns(2)
+                            new_num_cheque = cc6.text_input("N° chèque", value=str(a.get("numero_cheque") or ""), key=f"a_chq_{ligne_id}")
+                            new_doc = cc7.file_uploader("Nouvelle preuve (optionnel)", type=["pdf", "png", "jpg", "jpeg"], key=f"a_doc_{ligne_id}")
+
+                            new_montant = new_qte * new_prix
+                            st.caption(f"Montant recalculé : **{new_montant:,.0f} F**")
+
+                            col_save, col_cancel, col_del = st.columns(3)
+                            with col_save:
+                                save = st.form_submit_button("💾 Enregistrer", use_container_width=True)
+                            with col_cancel:
+                                cancel = st.form_submit_button("❌ Annuler", use_container_width=True)
+                            with col_del:
+                                delete = st.form_submit_button("🗑️ Supprimer", use_container_width=True)
+
+                            if save:
+                                try:
+                                    update_data = {
+                                        "date": new_date.isoformat(),
+                                        "quantite": new_qte,
+                                        "prix_unitaire": new_prix,
+                                        "montant": new_montant,
+                                        "numero_bl": new_bl or None,
+                                        "numero_bc": new_bc or None,
+                                        "numero_cheque": new_num_cheque or None,
+                                    }
+                                    if new_doc is not None:
+                                        if new_doc.type in ["image/jpeg", "image/png"]:
+                                            file_bytes = compress_image(new_doc)
+                                            ext = "jpg"
+                                        else:
+                                            file_bytes = new_doc.read()
+                                            ext = new_doc.name.split(".")[-1]
+                                        file_name = f"achats/{datetime.now().strftime('%Y%m%d%H%M%S')}_{uuid.uuid4().hex[:8]}.{ext}"
+                                        conn.storage.from_("justificatifs").upload(path=file_name, file=file_bytes)
+                                        update_data["document_url"] = conn.storage.from_("justificatifs").get_public_url(file_name)
+
+                                    conn.table("achats").update(update_data).eq("id", ligne_id).execute()
+                                    log_audit(get_initiales(), "achats", ligne_id, "modification",
+                                              {k: a.get(k) for k in update_data}, update_data)
+                                    st.session_state.edit_achat_id = None
+                                    st.success("Achat modifié ✅")
+                                    st.rerun()
+                                except Exception as e:
+                                    st.error(f"Erreur : {e}")
+
+                            if cancel:
+                                st.session_state.edit_achat_id = None
+                                st.rerun()
+
+                            if delete:
+                                conn.table("achats").delete().eq("id", ligne_id).execute()
+                                st.session_state.edit_achat_id = None
+                                st.success("Achat supprimé ✅")
+                                st.rerun()
+                        st.markdown("---")
+
+                st.markdown("### Totaux sur la période")
+                receptions = df_a[df_a["type_operation"] == "reception"] if not df_a.empty else pd.DataFrame()
+                commandes = df_a[df_a["type_operation"] == "commande"] if not df_a.empty else pd.DataFrame()
+
+                c1, c2, c3 = st.columns(3)
+                c1.metric("Litres reçus", f"{receptions['quantite'].sum() if not receptions.empty else 0:,.0f} L")
+                c2.metric("Litres commandés", f"{commandes['quantite_commandee'].fillna(0).sum() if not commandes.empty else 0:,.0f} L")
+                c3.metric("Montant achats", f"{receptions['montant'].sum() if not receptions.empty else 0:,.0f} F")
+
+# ============================================================
+# Onglet 6 — Historique et correction
+# ============================================================
+def onglet_historique():
+    st.subheader("📜 Historique et correction")
+
+    col1, col2 = st.columns(2)
+    with col1:
+        debut = st.date_input("Du", value=date.today() - timedelta(days=30), key="hist_debut")
+    with col2:
+        fin = st.date_input("Au", value=date.today(), key="hist_fin")
+
+    tab_saisies, tab_achats, tab_bilans = st.tabs([
+        "✍️ Saisies du jour", "📦 Réceptions / Commandes", "📑 Bilans Validés"
+    ])
+
+    with tab_saisies:
+        res = conn.table("mouvements_journaliers").select("*").gte("date", debut.isoformat()).lte("date", fin.isoformat()).order("date", desc=True).execute()
+        if res.data:
+            df = pd.DataFrame(res.data)
+            carburants = {c["id"]: c["nom"] for c in get_carburants()}
+            df["carburant"] = df["carburant_id"].map(carburants)
+            if "lignes_deverrouillees" not in st.session_state:
+                st.session_state.lignes_deverrouillees = set()
+
+            for _, m in df.iterrows():
+                ligne_id = m["id"]
+                deverrouillee = ligne_id in st.session_state.lignes_deverrouillees
+                c1, c2, c3, c4, c5, c6 = st.columns([1.5, 1.5, 1.2, 1.2, 1.5, 0.6])
+                c1.write(f"**{m['date']}**")
+                c2.write(f"{m['carburant']}")
+                c3.write(f"{m['ventes']:.0f} L")
+                c4.write(f"{m['recette']:,.0f} F")
+                c5.write(f"Par: {m.get('saisi_par', '?')}")
+                with c6:
+                    if st.button("🔓" if deverrouillee else "🔒", key=f"c_{ligne_id}"):
+                        if deverrouillee:
+                            st.session_state.lignes_deverrouillees.discard(ligne_id)
+                        else:
+                            st.session_state.lignes_deverrouillees.add(ligne_id)
+                        st.rerun()
+
+                if deverrouillee:
+                    with st.form(f"f_{ligne_id}"):
+                        cc1, cc2, cc3 = st.columns(3)
+                        new_sd = cc1.number_input("Stock début", value=float(m["stock_debut"]), key=f"sd_{ligne_id}")
+                        new_en = cc1.number_input("Entrées", value=float(m["entrees"]), key=f"en_{ligne_id}")
+                        new_ve = cc2.number_input("Ventes", value=float(m["ventes"]), key=f"ve_{ligne_id}")
+                        new_pr = cc2.number_input("Prix", value=float(m["prix_vente"]), key=f"pr_{ligne_id}")
+                        new_ja = cc3.number_input("Jauge", value=float(m["jauge_reelle"]) if m.get("jauge_reelle") else 0.0, key=f"ja_{ligne_id}")
+
+                        save = st.form_submit_button("💾 Sauvegarder")
+                        if save:
+                            n_sf = new_sd + new_en - new_ve
+                            n_rec = new_ve * new_pr
+                            nouvelle = {"stock_debut": new_sd, "entrees": new_en, "ventes": new_ve,
+                                        "stock_fin": n_sf, "prix_vente": new_pr, "recette": n_rec,
+                                        "jauge_reelle": new_ja if new_ja > 0 else None}
+                            conn.table("mouvements_journaliers").update(nouvelle).eq("id", ligne_id).execute()
+                            log_audit(get_initiales(), "mouvements_journaliers", ligne_id, "modification",
+                                      {k: m.get(k) for k in nouvelle}, nouvelle)
+                            st.session_state.lignes_deverrouillees.discard(ligne_id)
+                            st.rerun()
+                st.markdown("---")
+
+    with tab_achats:
+        res_a = conn.table("achats").select("*").gte("date", debut.isoformat()).lte("date", fin.isoformat()).order("date", desc=True).execute()
+        if res_a.data:
+            df_a = pd.DataFrame(res_a.data)
+            df_a["Type"] = df_a["type_operation"].map({"reception": "Réception", "commande": "Commande"})
+            df_a["Justificatif"] = df_a["document_url"].apply(lambda u: f'<a href="{u}" target="_blank">📄 Voir</a>' if u else "—")
+            st.write(df_a[["date", "Type", "numero_bl", "numero_bc", "quantite", "montant", "saisi_par", "Justificatif"]].to_html(escape=False, index=False), unsafe_allow_html=True)
+        else:
+            st.info("Aucun achat sur cette période.")
+
+    with tab_bilans:
+        res_b = conn.table("bilans_mensuels").select("*").order("date_generation", desc=True).execute()
+        if res_b.data:
+            for b in res_b.data:
+                with st.expander(f"Bilan du {b['mois']} (généré le {b['date_generation'][:10]}) - Par {b.get('saisi_par', '?')}"):
+                    c1, c2, c3 = st.columns(3)
+                    c1.metric("Recettes", f"{b['total_recettes']:,.0f} F")
+                    c2.metric("Dépenses", f"{b['total_charges_fixes'] + b['total_charges_variables'] + b['total_salaires'] + b['total_remboursements']:,.0f} F")
+                    c3.metric("Bénéfice / Perte", f"{b['benefice_net']:,.0f} F")
+                    st.json(b["details_json"])
+        else:
+            st.info("Aucun bilan validé pour l'instant.")
+
+
+# ============================================================
+# Fonction principale
+# ============================================================
+def afficher():
+    st.header("📝 Espace Comptable")
+
+    tab1, tab2, tab3, tab4, tab5, tab6 = st.tabs([
+        "✍️ Saisie du jour",
+        "📅 Totaux mensuels",
+        "💰 Charges",
+        "📦 Réceptions / Commandes",
+        "⚖️ Bilan",
+        "📜 Historique et correction",
+    ])
+    with tab1:
+        onglet_saisie_jour()
+    with tab2:
+        onglet_totaux_mensuels()
+    with tab3:
+        onglet_charges()
+    with tab4:
+        onglet_receptions_commandes()
+    with tab5:
+        onglet_bilan()
+    with tab6:
+        onglet_historique()
+=============== FICHIER: ./import_json.py ===============
+"""
+Script d'import JSON vers Supabase.
+Usage : python3 import_json.py <chemin_fichier.json>
+Exemple : python3 import_json.py data/juin_2026.json
+"""
+
+import sys
+import json
+from utils import conn, get_carburants
+
+
+def main():
+    if len(sys.argv) < 2:
+        print("Usage : python3 import_json.py <fichier.json>")
+        print("Exemple : python3 import_json.py data/juin_2026.json")
+        sys.exit(1)
+
+    fichier = sys.argv[1]
+
+    # Charger les carburants
+    carburants = get_carburants()
+    carburants_map = {c["nom"]: c["id"] for c in carburants}
+    print(f"🔧 Carburants : {carburants_map}")
+
+    # Charger le JSON
+    with open(fichier, "r", encoding="utf-8") as f:
+        mouvements = json.load(f)
+
+    print(f"📂 {len(mouvements)} lignes à importer depuis {fichier}")
+
+    # Aperçu
+    print("\n--- 5 premières lignes ---")
+    for m in mouvements[:5]:
+        print(f"   {m['date']} | {m['carburant']} | "
+              f"stock_debut={m['stock_debut']} | ventes={m['ventes']} | "
+              f"stock_fin={m['stock_fin']} | recette={m['recette']}")
+        if m.get("note"):
+            print(f"      ⚠️ Note : {m['note']}")
+
+    # Compter les anomalies
+    anomalies = [m for m in mouvements if m.get("note")]
+    print(f"\n⚠️ {len(anomalies)} lignes avec une note")
+
+    # Confirmation
+    print("\n" + "=" * 60)
+    reponse = input("Confirmer l'import ? (oui/non) : ").strip().lower()
+    if reponse != "oui":
+        print("❌ Import annulé.")
+        return
+
+    # Insertion
+    print("\n📤 Insertion dans Supabase...")
+    inserted = 0
+    errors = 0
+    for m in mouvements:
+        try:
+            data = {
+                "date": m["date"],
+                "carburant_id": carburants_map[m["carburant"]],
+                "stock_debut": m["stock_debut"],
+                "entrees": m["entrees"],
+                "ventes": m["ventes"],
+                "stock_fin": m["stock_fin"],
+                "prix_vente": m["prix_vente"],
+                "recette": m["recette"],
+                "notes": m.get("note"),
+            }
+            conn.table("mouvements_journaliers").upsert(
+                data, on_conflict="date,carburant_id"
+            ).execute()
+            inserted += 1
+        except Exception as e:
+            errors += 1
+            print(f"   ❌ {m['date']} {m['carburant']} : {e}")
+
+    print(f"\n✅ {inserted} lignes insérées, {errors} erreurs")
+
+
+if __name__ == "__main__":
+    main()
+=============== FICHIER: ./import_excel.py ===============
+"""
+Script d'import des données Excel vers Supabase.
+Usage :
+    python3 import_excel.py <chemin_fichier.xlsx> <nom_feuille>
+Exemple :
+    python3 import_excel.py "data/Tableau suivi jouralier  filling 2026 (1).xlsx" "Suivi Journalier"
+"""
+
+import sys
+import pandas as pd
+from datetime import datetime, date, timedelta
+from utils import conn, get_carburants
+
+
+# ============================================================
+# Conversion des dates Excel
+# ============================================================
+def excel_date_to_date(valeur):
+    """
+    Convertit une valeur de date Excel en date Python.
+    Gère les numéros de série (46180) et les vraies dates.
+    """
+    if pd.isna(valeur):
+        return None
+    if isinstance(valeur, (datetime, pd.Timestamp)):
+        return valeur.date()
+    if isinstance(valeur, date):
+        return valeur
+    try:
+        # Numéro de série Excel : 46180 = ?
+        # Excel compte les jours depuis 1900-01-01, avec bug du 29/02/1900
+        # Pour être sûr, on utilise la conversion standard pandas
+        return pd.to_datetime(valeur, unit="D", origin="1899-12-30").date()
+    except Exception:
+        return None
+
+
+# ============================================================
+# Normalisation des carburants
+# ============================================================
+def normaliser_carburant(nom):
+    """Retourne 'Essence' ou 'Diesel', peu importe l'orthographe."""
+    if pd.isna(nom):
+        return None
+    n = str(nom).strip().lower()
+    # Enlever les accents
+    n = n.replace("é", "e").replace("è", "e").replace("ê", "e")
+    if "ess" in n:
+        return "Essence"
+    if "die" in n or "gas" in n or "go" in n:
+        return "Diesel"
+    return None
+
+
+# ============================================================
+# Nettoyage d'une valeur numérique
+# ============================================================
+def to_float(valeur):
+    """Convertit en float, retourne None si vide ou invalide."""
+    if pd.isna(valeur):
+        return None
+    try:
+        return float(valeur)
+    except (ValueError, TypeError):
+        return None
+
+
+# ============================================================
+# Lecture de la feuille et préparation des lignes
+# ============================================================
+def lire_feuille(fichier, feuille):
+    """Lit une feuille Excel et retourne les mouvements propres."""
+    print(f"\n📂 Lecture de {fichier} / feuille '{feuille}'")
+    df = pd.read_excel(fichier, sheet_name=feuille)
+    print(f"   {len(df)} lignes brutes lues")
+
+    # Filtrer les colonnes utiles
+    colonnes_utiles = ["Date", "Carburant", "Stock Début (L)", "Entrées (L)",
+                       "Ventes (L)", "Stock Fin (L)", "Prix/L",
+                       "recette Es", "Recette ds", "Recette Tt", "stock Fin"]
+    colonnes_presentes = [c for c in colonnes_utiles if c in df.columns]
+    df = df[colonnes_presentes].copy()
+
+    # Supprimer les lignes où carburant est vide
+    df = df[df["Carburant"].notna()].copy()
+    print(f"   {len(df)} lignes avec carburant identifié")
+
+    # Normaliser le carburant
+    df["Carburant"] = df["Carburant"].apply(normaliser_carburant)
+    df = df[df["Carburant"].notna()].copy()
+    print(f"   {len(df)} lignes avec carburant reconnu (Essence/Diesel)")
+
+    # === Propagation de la date ===
+    # La date n'apparaît que sur certaines lignes ; on la propage vers le bas
+    df["Date_propagee"] = df["Date"].ffill()
+
+    # Convertir les dates
+    df["Date_ok"] = df["Date_propagee"].apply(excel_date_to_date)
+
+    # Supprimer les lignes sans date
+    df = df[df["Date_ok"].notna()].copy()
+    print(f"   {len(df)} lignes avec date valide")
+
+    return df
+
+
+# ============================================================
+# Transformation en mouvements prêts pour Supabase
+# ============================================================
+def preparer_mouvements(df, carburants_map):
+    """Transforme le DataFrame en liste de dicts pour Supabase."""
+    mouvements = []
+    anomalies = []
+
+    for _, row in df.iterrows():
+        carburant_id = carburants_map.get(row["Carburant"])
+        if not carburant_id:
+            continue
+
+        stock_debut = to_float(row.get("Stock Début (L)")) or 0.0
+        entrees = to_float(row.get("Entrées (L)")) or 0.0
+        ventes = to_float(row.get("Ventes (L)")) or 0.0
+        stock_fin = to_float(row.get("Stock Fin (L)"))
+        prix = to_float(row.get("Prix/L")) or 0.0
+
+        # Recalculer le stock fin si absent
+        if stock_fin is None:
+            stock_fin = stock_debut + entrees - ventes
+
+        # Recalculer la recette
+        recette = ventes * prix
+
+        # Détection anomalies
+        notes = None
+        if stock_fin < 0:
+            notes = f"Stock fin négatif ({stock_fin:.0f} L) - à vérifier"
+            anomalies.append({
+                "date": row["Date_ok"],
+                "carburant": row["Carburant"],
+                "raison": f"Stock fin négatif ({stock_fin:.0f} L)",
+            })
+        if stock_debut == 0 and entrees == 0 and ventes == 0 and stock_fin == 0:
+            notes = "Ligne vide (toutes valeurs à 0)"
+            anomalies.append({
+                "date": row["Date_ok"],
+                "carburant": row["Carburant"],
+                "raison": "Ligne vide",
+            })
+
+        mouvement = {
+            "date": row["Date_ok"].isoformat(),
+            "carburant_id": carburant_id,
+            "stock_debut": stock_debut,
+            "entrees": entrees,
+            "ventes": ventes,
+            "stock_fin": stock_fin,
+            "prix_vente": prix,
+            "recette": recette,
+            "notes": notes,
+        }
+        mouvements.append(mouvement)
+
+    return mouvements, anomalies
+
+
+# ============================================================
+# Programme principal
+# ============================================================
+def main():
+    if len(sys.argv) < 3:
+        print("Usage : python3 import_excel.py <fichier.xlsx> <feuille>")
+        print("Exemple : python3 import_excel.py 'data/fichier.xlsx' 'Suivi Journalier'")
+        sys.exit(1)
+
+    fichier = sys.argv[1]
+    feuille = sys.argv[2]
+
+    # Charger les carburants depuis Supabase
+    carburants = get_carburants()
+    carburants_map = {c["nom"]: c["id"] for c in carburants}
+    print(f"🔧 Carburants Supabase : {carburants_map}")
+
+    # Lire la feuille
+    df = lire_feuille(fichier, feuille)
+
+    if df.empty:
+        print("❌ Aucune donnée exploitable.")
+        return
+
+    # Préparer les mouvements
+    mouvements, anomalies = preparer_mouvements(df, carburants_map)
+
+    # === Aperçu ===
+    print("\n" + "=" * 60)
+    print(f"📊 APERÇU DE L'IMPORT")
+    print("=" * 60)
+    print(f"Lignes à importer : {len(mouvements)}")
+    print(f"Anomalies détectées : {len(anomalies)}")
+
+    if mouvements:
+        print("\n--- 5 premières lignes ---")
+        for m in mouvements[:5]:
+            print(f"   {m['date']} | carburant_id={m['carburant_id']} | "
+                  f"stock_debut={m['stock_debut']:.0f} | ventes={m['ventes']:.0f} | "
+                  f"stock_fin={m['stock_fin']:.0f} | recette={m['recette']:.0f}")
+
+    if anomalies:
+        print("\n--- Anomalies détectées ---")
+        for a in anomalies:
+            print(f"   ⚠️ {a['date']} | {a['carburant']} | {a['raison']}")
+
+    # === Confirmation ===
+    print("\n" + "=" * 60)
+    reponse = input("Confirmer l'import ? (oui/non) : ").strip().lower()
+    if reponse != "oui":
+        print("❌ Import annulé.")
+        return
+
+    # === Insertion Supabase ===
+    print("\n📤 Insertion dans Supabase...")
+    inserted = 0
+    errors = 0
+    for m in mouvements:
+        try:
+            conn.table("mouvements_journaliers").upsert(
+                m, on_conflict="date,carburant_id"
+            ).execute()
+            inserted += 1
+        except Exception as e:
+            errors += 1
+            print(f"   ❌ Erreur sur {m['date']} : {e}")
+
+    print(f"\n✅ {inserted} lignes insérées, {errors} erreurs")
+    print("🎉 Import terminé.")
+
+
+if __name__ == "__main__":
+    main()
+=============== FICHIER: ./.streamlit/secrets.toml ===============
+[connections.supabase]
+SUPABASE_URL = "https://lumqvowepmonwusdmrjd.supabase.co"
+SUPABASE_KEY = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6Imx1bXF2b3dlcG1vbnd1c2RtcmpkIiwicm9sZSI6ImFub24iLCJpYXQiOjE3ODk5MjgyMTMsImV4cCI6MjEwNTUwNDIxM30.g5f9UKsHLQ5L7ObzwXVGNyr8cGzNKzL36I6YRZIKmDA"
+=============== FICHIER: ./test_lecture.py ===============
+import pandas as pd
+
+fichier = "data/Tableau suivi jouralier  filling 2026 (1).xlsx"
+
+# Liste des feuilles
+xl = pd.ExcelFile(fichier)
+print("Feuilles disponibles :", xl.sheet_names)
+
+# Lecture de la feuille Suivi Journalier (les 15 premières lignes)
+df = pd.read_excel(fichier, sheet_name="Suivi Journalier", nrows=15)
+print("\n--- Aperçu Suivi Journalier ---")
+print(df.to_string())
+=============== FICHIER: ./vue_secretaire.py ===============
+import streamlit as st
+import pandas as pd
+from datetime import date, timedelta
+from fpdf import FPDF
+from utils import conn
+
+
+def generer_pdf_vente(v):
+    """Génère un PDF de facture à partir d'une ligne ventes_pompe"""
+    pdf = FPDF()
+    pdf.add_page()
+    pdf.set_font("Helvetica", "B", 16)
+    pdf.cell(0, 10, "Station-Service", ln=True, align="C")
+    pdf.ln(5)
+    pdf.set_font("Helvetica", "", 11)
+
+    lignes = [
+        ("Ticket n°", v["numero_ticket"]),
+        ("Date", str(v["horodatage"])[:19]),
+    ]
+    if v.get("pompe"):
+        lignes.append(("Pompe", f"n°{v['pompe']}"))
+    lignes.extend([
+        ("Litres", f"{v['litres']:.2f} L"),
+        ("Montant", f"{v['montant']:,.0f} F"),
+        ("Billet", f"{v['billet_recu']:,.0f} F"),
+        ("Monnaie", f"{v['monnaie_rendue']:,.0f} F"),
+    ])
+    if v.get("matricule"):
+        lignes.append(("Matricule", v["matricule"]))
+    if v.get("nom_client"):
+        lignes.append(("Client", v["nom_client"]))
+
+    for label, valeur in lignes:
+        pdf.cell(60, 8, f"{label} :", border=0)
+        pdf.cell(0, 8, str(valeur), ln=True)
+
+    return bytes(pdf.output())
+
+
+def afficher():
+    st.header("📨 Dashboard Secrétaire — Factures")
+
+    col1, col2 = st.columns(2)
+    with col1:
+        debut = st.date_input("Du", value=date.today() - timedelta(days=7))
+    with col2:
+        fin = st.date_input("Au", value=date.today())
+
+    result = (conn.table("ventes_pompe")
+              .select("*")
+              .gte("horodatage", f"{debut.isoformat()}T00:00:00")
+              .lte("horodatage", f"{fin.isoformat()}T23:59:59")
+              .order("horodatage", desc=True)
+              .execute())
+
+    if not result.data:
+        st.info("Aucune vente sur cette période.")
+        return
+
+    df = pd.DataFrame(result.data)
+
+    filtre = st.radio(
+        "Afficher",
+        ["À envoyer", "Envoyées par pompiste", "Envoyées par secrétaire", "Toutes"],
+        horizontal=True,
+    )
+    if filtre == "À envoyer":
+        df = df[df["envoye"] != True]
+    elif filtre == "Envoyées par pompiste":
+        df = df[df["envoye_par"] == "pompiste"]
+    elif filtre == "Envoyées par secrétaire":
+        df = df[df["envoye_par"] == "secretaire"]
+
+    if len(df) == 0:
+        st.success("Aucune facture dans cette catégorie. ✅")
+        return
+
+    st.caption(f"{len(df)} facture(s) affichée(s)")
+
+    for _, v in df.iterrows():
+        titre = f"Ticket {v['numero_ticket']} — {v['montant']:,.0f} F"
+        if v.get("envoye"):
+            titre += f"  ✅ ({v.get('envoye_par', '?')})"
+
+        with st.expander(titre):
+            col_info, col_action = st.columns([2, 1])
+
+            with col_info:
+                st.write(f"**Date** : {v['horodatage']}")
+                st.write(f"**Litres** : {v['litres']} L")
+                st.write(f"**Montant** : {v['montant']:,.0f} F")
+                st.write(f"**Monnaie** : {v['monnaie_rendue']:,.0f} F")
+                if v.get("pompe"):
+                    st.write(f"**Pompe** : n°{v['pompe']}")
+                if v.get("matricule"):
+                    st.write(f"**Matricule** : {v['matricule']}")
+                if v.get("nom_client"):
+                    st.write(f"**Client** : {v['nom_client']}")
+
+            with col_action:
+                pdf = generer_pdf_vente(v)
+                st.download_button(
+                    "📄 PDF",
+                    data=pdf,
+                    file_name=f"facture_{v['numero_ticket']}.pdf",
+                    mime="application/pdf",
+                    key=f"pdf_{v['numero_ticket']}",
+                    use_container_width=True,
+                )
+
+                if not v["envoye"]:
+                    if st.button(
+                        "✅ Marquer envoyé",
+                        key=f"env_{v['numero_ticket']}",
+                        use_container_width=True,
+                    ):
+                        conn.table("ventes_pompe").update({
+                            "envoye": True,
+                            "envoye_par": "secretaire",
+                        }).eq("id", v["id"]).execute()
+                        st.rerun()
+
+            if v.get("nom_client"):
+                message = (
+                    f"Bonjour {v['nom_client']}, voici votre facture "
+                    f"n° {v['numero_ticket']} d'un montant de "
+                    f"{v['montant']:,.0f} F. Merci de votre confiance."
+                )
+                st.markdown(
+                    f"[📱 Envoyer par WhatsApp](https://wa.me/?text={message.replace(' ', '%20')})",
+                    unsafe_allow_html=True,
+                )
+=============== FICHIER: ./creer_comptes.py ===============
+import bcrypt
+from utils import conn
+
+
+# Liste des utilisateurs de démonstration
+utilisateurs = [
+    {
+        "email": "admin@station.com",
+        "nom": "Administrateur",
+        "mot_de_passe": "admin123",
+        "role": "admin",
+    },
+    {
+        "email": "gerant@station.com",
+        "nom": "Le Gérant",
+        "mot_de_passe": "gerant123",
+        "role": "gerant",
+    },
+    {
+        "email": "comptable@station.com",
+        "nom": "La Comptable",
+        "mot_de_passe": "comptable123",
+        "role": "comptable",
+    },
+    {
+        "email": "pompiste@station.com",
+        "nom": "Moussa (pompiste)",
+        "mot_de_passe": "pompiste123",
+        "role": "pompiste",
+    },
+    {
+        "email": "secretaire@station.com",
+        "nom": "La Secrétaire",
+        "mot_de_passe": "secretaire123",
+        "role": "secretaire",
+    },
+]
+
+
+def creer_utilisateurs():
+    for u in utilisateurs:
+        # Vérifier si l'utilisateur existe déjà
+        existant = (conn.table("utilisateurs")
+                    .select("id")
+                    .eq("email", u["email"])
+                    .execute())
+        if existant.data:
+            print(f"⏭️  {u['email']} existe déjà, on passe.")
+            continue
+
+        # Hacher le mot de passe
+        hashed = bcrypt.hashpw(
+            u["mot_de_passe"].encode("utf-8"),
+            bcrypt.gensalt(),
+        ).decode("utf-8")
+
+        # Insérer
+        conn.table("utilisateurs").insert({
+            "email": u["email"],
+            "nom": u["nom"],
+            "mot_de_passe_hash": hashed,
+            "role": u["role"],
+            "actif": True,
+        }).execute()
+
+        print(f"✅ {u['email']} créé ({u['role']})")
+
+
+if __name__ == "__main__":
+    creer_utilisateurs()
+    print("\n🎉 Terminé.")
+=============== FICHIER: ./utils.py ===============
+import streamlit as st
+from st_supabase_connection import SupabaseConnection
+from datetime import date, timedelta
+
+
+@st.cache_resource
+def get_conn():
+    return st.connection("supabase", type=SupabaseConnection)
+
+
+conn = get_conn()
+
+
+def get_stock_fin_veille(carburant_id: int, jour: date):
+    """Récupère le stock_fin de la veille (équivalent Excel : référence à la ligne du dessus)"""
+    hier = jour - timedelta(days=1)
+    result = (conn.table("mouvements_journaliers")
+              .select("stock_fin")
+              .eq("carburant_id", carburant_id)
+              .eq("date", hier.isoformat())
+              .execute())
+    if result.data:
+        return float(result.data[0]["stock_fin"])
+    return 0.0
+
+
+def get_prix_actuel(carburant_id: int):
+    """Récupère le prix de vente actuel d'un carburant (prix du jour)."""
+    return get_prix_au(carburant_id, date.today())
+
+
+def get_prix_au(carburant_id: int, jour):
+    """
+    Récupère le prix de vente en vigueur à une date donnée.
+    Utilise la table prix_historique.
+    """
+    if isinstance(jour, str):
+        jour_iso = jour
+    else:
+        jour_iso = jour.isoformat()
+
+    result = (conn.table("prix_historique")
+              .select("prix_vente")
+              .eq("carburant_id", carburant_id)
+              .lte("date_debut", jour_iso)
+              .or_(f"date_fin.is.null,date_fin.gte.{jour_iso}")
+              .order("date_debut", desc=True)
+              .limit(1)
+              .execute())
+
+    if result.data:
+        return float(result.data[0]["prix_vente"])
+
+    # Fallback : si rien dans l'historique, on prend le prix du carburant
+    fallback = (conn.table("carburants")
+                .select("prix_vente_actuel")
+                .eq("id", carburant_id)
+                .execute())
+    if fallback.data:
+        return float(fallback.data[0]["prix_vente_actuel"])
+    return 0.0
+
+def get_carburants():
+    result = conn.table("carburants").select("*").order("id").execute()
+    return result.data
+
+
+def sauvegarder_mouvement(data: dict):
+    """Enregistre un mouvement, avec upsert pour éviter les doublons"""
+    conn.table("mouvements_journaliers").upsert(
+        data, on_conflict="date,carburant_id"
+    ).execute()
+
+
+def log_audit(utilisateur, table_cible, ligne_id, action, ancienne, nouvelle):
+    """Enregistre une modification dans audit_log"""
+    try:
+        conn.table("audit_log").insert({
+            "utilisateur": utilisateur or "inconnu",
+            "table_cible": table_cible,
+            "ligne_id": ligne_id,
+            "action": action,
+            "ancienne_valeur": ancienne,
+            "nouvelle_valeur": nouvelle,
+        }).execute()
+    except Exception as e:
+        st.warning(f"Impossible d'écrire dans le journal d'audit : {e}")
+=============== FICHIER: ./app.py ===============
+import streamlit as st
+
+st.set_page_config(page_title="Station-Service", layout="wide")
+
+# Initialise le cookie manager AVANT tout
+from cookies_helper import get_cookie_manager
+get_cookie_manager()
+
+import auth
+from utils import get_carburants, get_prix_au
+from datetime import date as _date
+
+# === Écran de connexion (une seule fois) ===
+utilisateur = auth.ecran_connexion()
+
+if not utilisateur:
+    st.stop()
+
+# === À partir d'ici, l'utilisateur est connecté ===
+role = utilisateur["role"]
+nom = utilisateur["nom"]
+
+st.sidebar.title("⛽ Station-Service")
+st.sidebar.markdown(f"**{nom}**")
+st.sidebar.caption(f"Rôle : {role}")
+
+# === Affichage des prix actuels ===
+st.sidebar.markdown("---")
+st.sidebar.markdown("**💵 Prix actuels**")
+for c in get_carburants():
+    prix = get_prix_au(c["id"], _date.today())
+    st.sidebar.markdown(f"**{c['nom']}** : {prix:,.0f} F/L")
+
+st.sidebar.markdown("---")
+
+# === Vues accessibles selon le rôle ===
+VUES_AUTORISEES = {
+    "admin":      ["💵 Prix carburants", "🏦 Remboursements", "👥 Employés",
+                   "📝 Comptable", "📊 Gérant", "⛽ Pompiste", "📨 Secrétaire",
+                   "⚙️ Admin"],
+    "gerant":     ["💵 Prix carburants", "🏦 Remboursements", "👥 Employés",
+                   "📊 Gérant"],
+    "comptable":  ["💵 Prix carburants", "🏦 Remboursements", "👥 Employés",
+                   "📝 Comptable", "📊 Gérant"],
+    "pompiste":   ["⛽ Pompiste", "📨 Secrétaire"],
+    "secretaire": ["📨 Secrétaire"],
+}
+
+vues = VUES_AUTORISEES.get(role, [])
+
+if not vues:
+    st.error("Aucune vue accessible pour votre rôle.")
+    st.stop()
+
+page = st.sidebar.radio("Navigation", vues)
+
+st.sidebar.markdown("---")
+if st.sidebar.button("🚪 Se déconnecter", use_container_width=True):
+    auth.deconnexion()
+
+# === Chargement des vues ===
+import vue_comptable
+import vue_gerant
+import vue_pompiste
+import vue_secretaire
+import vue_admin
+import vue_prix
+import vue_remboursement
+import vue_employes
+
+if page == "💵 Prix carburants":
+    vue_prix.afficher()
+elif page == "🏦 Remboursements":
+    vue_remboursement.afficher()
+elif page == "👥 Employés":
+    vue_employes.afficher()
+elif page == "📝 Comptable":
+    vue_comptable.afficher()
+elif page == "📊 Gérant":
+    vue_gerant.afficher()
+elif page == "⛽ Pompiste":
+    vue_pompiste.afficher()
+elif page == "📨 Secrétaire":
+    vue_secretaire.afficher()
+elif page == "⚙️ Admin":
+    vue_admin.afficher()
+=============== FICHIER: ./vue_remboursement.py ===============
+import streamlit as st
+from PIL import Image
+import io
+from datetime import date, datetime
+import uuid
+import pandas as pd
+from utils import conn, log_audit
+
+
+def compress_image(file, max_size=(1200, 1200), quality=75):
+    try:
+        img = Image.open(file)
+        img.thumbnail(max_size, Image.Resampling.LANCZOS)
+        buffer = io.BytesIO()
+        img.convert('RGB').save(buffer, format='JPEG', quality=quality)
+        return buffer.getvalue()
+    except Exception:
+        return file.read()
+
+
+def afficher():
+    st.header("🏦 Gestion des Remboursements et Crédits")
+
+    tab_suivi, tab_nouveau, tab_archives, tab_bilan = st.tabs([
+        "💳 Suivi des Crédits",
+        "➕ Ajouter un Crédit",
+        "📁 Archives",
+        "📊 Bilan",
+    ])
+
+    nom_user = st.session_state.get("utilisateur", {}).get("nom", "Inconnu")
+
+    # ==========================================
+    # SOUS-ONGLET 1 : SUIVI
+    # ==========================================
+    with tab_suivi:
+        res = conn.table("credits").select("*").eq("archive", False).order("nom_entite").execute()
+        if not res.data:
+            st.info("Aucun crédit actif. Utilisez l'onglet '➕ Ajouter un Crédit'.")
+        else:
+            for c in res.data:
+                initial = float(c["montant_initial"])
+                rembourse = float(c["montant_rembourse"])
+                reste = initial - rembourse
+                mensualite = float(c["mensualite"]) if c.get("mensualite") else 0.0
+                date_echeance = c.get("date_echeance")
+                type_credit = c.get("type_credit", "mensualite_fixe")
+
+                # Calcul de la prévision uniquement si mensualité renseignée
+                if type_credit == "mensualite_fixe" and mensualite > 0:
+                    mois_restants = int(reste / mensualite)
+                    if reste % mensualite > 0:
+                        mois_restants += 1
+                    texte_prevision = f"**{mois_restants} mois**"
+                else:
+                    texte_prevision = "— (libre)"
+
+                pourcentage = (rembourse / initial) * 100 if initial > 0 else 0
+
+                # Icône selon le type
+                icone_type = {
+                    "mensualite_fixe": "📅",
+                    "libre": "🔄",
+                    "ponctuel": "💥"
+                }.get(type_credit, "💳")
+
+                with st.container(border=True):
+                    col_titre, col_btn = st.columns([4, 1])
+                    with col_titre:
+                        st.subheader(f"{icone_type} Crédit : {c['nom_entite']}")
+                    with col_btn:
+                        if st.button("📁 Fin & Archiver", key=f"btn_arch_{c['id']}", use_container_width=True):
+                            st.session_state.archive_id = c["id"]
+                            st.rerun()
+
+                    if st.session_state.get("archive_id") == c["id"]:
+                        with st.container(border=True):
+                            st.warning(f"⚠️ Vous êtes sur le point d'archiver le crédit **{c['nom_entite']}**.")
+                            if reste > 0:
+                                st.error(f"❌ Ce crédit n'est **PAS totalement remboursé**. Reste : **{reste:,.0f} F**")
+                            else:
+                                st.success("✅ Ce crédit est totalement remboursé.")
+                            motif = st.text_area("Motif d'archivage (obligatoire)", key=f"motif_{c['id']}")
+                            col_ok, col_no = st.columns(2)
+                            with col_ok:
+                                if st.button("✅ Confirmer", type="primary", use_container_width=True,
+                                             key=f"ok_arch_{c['id']}", disabled=(not motif or len(motif.strip()) < 3)):
+                                    conn.table("credits").update({
+                                        "archive": True, "motif_archive": motif.strip(),
+                                        "date_archive": datetime.now().isoformat(),
+                                    }).eq("id", c["id"]).execute()
+                                    log_audit(nom_user, "credits", c["id"], "modification",
+                                              {"archive": False}, {"archive": True, "motif": motif})
+                                    st.session_state.archive_id = None
+                                    st.success("Crédit archivé ✅")
+                                    st.rerun()
+                            with col_no:
+                                if st.button("❌ Annuler", use_container_width=True, key=f"no_arch_{c['id']}"):
+                                    st.session_state.archive_id = None
+                                    st.rerun()
+
+                    st.markdown(f"""
+                    <div style="display: flex; justify-content: space-between; margin-bottom: 10px;">
+                        <div style="background-color: #ff4b4b; color: white; padding: 10px; border-radius: 5px; text-align: center; width: 30%;">
+                            <b>Dette Initiale</b><br>{initial:,.0f} F
+                        </div>
+                        <div style="background-color: #ffa500; color: white; padding: 10px; border-radius: 5px; text-align: center; width: 30%;">
+                            <b>Reste à Payer</b><br>{reste:,.0f} F
+                        </div>
+                        <div style="background-color: #00cc66; color: white; padding: 10px; border-radius: 5px; text-align: center; width: 30%;">
+                            <b>Déjà Remboursé</b><br>{rembourse:,.0f} F
+                        </div>
+                    </div>
+                    """, unsafe_allow_html=True)
+
+                    st.progress(min(pourcentage / 100, 1.0), text=f"Progression : {pourcentage:.1f} %")
+
+                    col1, col2, col3 = st.columns(3)
+                    if type_credit == "mensualite_fixe" and mensualite > 0:
+                        col1.info(f"💵 Mensualité : **{mensualite:,.0f} F/mois**")
+                    else:
+                        col1.caption("💵 Pas de mensualité fixe")
+                    col2.warning(f"⏳ Prévision : {texte_prevision}")
+                    if date_echeance:
+                        try:
+                            ech = pd.to_datetime(date_echeance).date()
+                            jours_restants = (ech - date.today()).days
+                            if jours_restants < 0:
+                                col3.error(f"⚠️ Échéance dépassée\n{ech.strftime('%d/%m/%Y')}")
+                            elif jours_restants < 30:
+                                col3.warning(f"⏰ Échéance proche\n{ech.strftime('%d/%m/%Y')}")
+                            else:
+                                col3.success(f"📅 Échéance : {ech.strftime('%d/%m/%Y')}")
+                        except Exception:
+                            col3.write(f"📅 Échéance : {date_echeance}")
+                    else:
+                        col3.caption("Pas d'échéance définie")
+
+                    with st.form(f"form_remb_{c['id']}"):
+                        st.markdown("**Ajouter un versement** (avec preuve)")
+                        col_d, col_m = st.columns(2)
+                        with col_d:
+                            date_v = st.date_input("Date du dépôt", value=date.today(), key=f"date_v_{c['id']}")
+                        with col_m:
+                            valeur_defaut = mensualite if mensualite > 0 else 0.0
+                            montant_ajout = st.number_input("Montant versé (F)", min_value=0.0, step=1000.0,
+                                                            value=valeur_defaut, key=f"mnt_{c['id']}")
+                        preuve = st.file_uploader("📸 Preuve de paiement (photo ou PDF)",
+                                                  type=["pdf", "png", "jpg", "jpeg"], key=f"preuve_{c['id']}")
+                        submit = st.form_submit_button("💾 Enregistrer le versement", use_container_width=True)
+
+                        if submit and montant_ajout > 0:
+                            try:
+                                document_url = None
+                                if preuve is not None:
+                                    if preuve.type in ["image/jpeg", "image/png"]:
+                                        file_bytes = compress_image(preuve)
+                                        ext = "jpg"
+                                    else:
+                                        file_bytes = preuve.read()
+                                        ext = preuve.name.split(".")[-1]
+                                    file_name = f"banque/{datetime.now().strftime('%Y%m%d%H%M%S')}_{uuid.uuid4().hex[:8]}.{ext}"
+                                    conn.storage.from_("justificatifs").upload(path=file_name, file=file_bytes)
+                                    document_url = conn.storage.from_("justificatifs").get_public_url(file_name)
+
+                                conn.table("remboursements_banque").insert({
+                                    "date": date_v.isoformat(), "nom_entite": c["nom_entite"],
+                                    "montant": montant_ajout, "document_url": document_url, "saisi_par": nom_user,
+                                }).execute()
+
+                                nouveau_rembourse = min(rembourse + montant_ajout, initial)
+                                conn.table("credits").update({"montant_rembourse": nouveau_rembourse}).eq("id", c["id"]).execute()
+                                log_audit(nom_user, "credits", c["id"], "modification",
+                                          {"montant_rembourse": rembourse},
+                                          {"montant_rembourse": nouveau_rembourse, "versement": montant_ajout})
+                                st.success(f"Versement de {montant_ajout:,.0f} F enregistré ✅")
+                                st.rerun()
+                            except Exception as e:
+                                st.error(f"Erreur : {e}")
+
+                    res_v = conn.table("remboursements_banque").select("*").eq("nom_entite", c["nom_entite"]).order("date", desc=True).execute()
+                    if res_v.data:
+                        with st.expander(f"📋 Historique des versements ({len(res_v.data)})"):
+                            df_v = pd.DataFrame(res_v.data)
+                            df_v["Justificatif"] = df_v["document_url"].apply(
+                                lambda u: f'<a href="{u}" target="_blank">📄 Voir</a>' if u else "—")
+                            st.write(
+                                df_v[["date", "montant", "saisi_par", "Justificatif"]]
+                                .rename(columns={"date": "Date", "montant": "Montant (F)", "saisi_par": "Saisi par"})
+                                .to_html(escape=False, index=False),
+                                unsafe_allow_html=True
+                            )
+
+    # ==========================================
+    # SOUS-ONGLET 2 : AJOUTER UN CRÉDIT
+    # ==========================================
+    with tab_nouveau:
+        st.markdown("### ➕ Ajouter un ou plusieurs crédits")
+        st.caption("Choisissez le type de crédit : avec mensualité fixe, libre, ou ponctuel.")
+
+        if "nouveaux_credits" not in st.session_state:
+            st.session_state.nouveaux_credits = []
+
+        types_possibles = {
+            "mensualite_fixe": "📅 Mensualité fixe (échéancier)",
+            "libre": "🔄 Libre (versements variables)",
+            "ponctuel": "💥 Ponctuel (remboursement unique)",
+        }
+
+        for i, ligne in enumerate(st.session_state.nouveaux_credits):
+            with st.container(border=True):
+                uid = ligne["uid"]
+                c1, c2, c3, c4, c5 = st.columns([2, 1.5, 1.5, 1.5, 0.5])
+                ligne["nom_entite"] = c1.text_input("Nom du crédit *", value=ligne.get("nom_entite", ""), key=f"nc_nom_{uid}")
+                ligne["montant_initial"] = c2.number_input("Montant initial (F) *", min_value=0.0, step=100000.0,
+                                                          value=ligne.get("montant_initial", 0.0), key=f"nc_init_{uid}")
+                ligne["montant_rembourse"] = c3.number_input("Déjà remboursé (F)", min_value=0.0, step=10000.0,
+                                                            value=ligne.get("montant_rembourse", 0.0), key=f"nc_remb_{uid}")
+
+                # Choix du type
+                type_actuel = ligne.get("type_credit", "mensualite_fixe")
+                type_options = list(types_possibles.keys())
+                index_type = type_options.index(type_actuel) if type_actuel in type_options else 0
+                ligne["type_credit"] = c4.selectbox(
+                    "Type de crédit",
+                    type_options,
+                    index=index_type,
+                    format_func=lambda x: types_possibles[x],
+                    key=f"nc_type_{uid}"
+                )
+
+                if c5.button("🗑️", key=f"nc_del_{uid}"):
+                    st.session_state.nouveaux_credits = [l for l in st.session_state.nouveaux_credits if l["uid"] != uid]
+                    st.rerun()
+
+                # Mensualité : obligatoire uniquement pour mensualite_fixe
+                col_mens, col_ech = st.columns([2, 3])
+                with col_mens:
+                    if ligne["type_credit"] == "mensualite_fixe":
+                        ligne["mensualite"] = st.number_input(
+                            "Mensualité (F) *", min_value=0.0, step=1000.0,
+                            value=ligne.get("mensualite", 0.0), key=f"nc_mens_{uid}"
+                        )
+                    else:
+                        ligne["mensualite"] = 0.0
+                        st.caption("💵 Pas de mensualité pour ce type")
+
+                with col_ech:
+                    ligne["date_echeance"] = st.date_input("📅 Échéance (optionnel)",
+                                                            value=ligne.get("date_echeance"),
+                                                            key=f"nc_ech_{uid}")
+
+        st.markdown("---")
+        col_add, col_save = st.columns(2)
+
+        with col_add:
+            if st.button("➕ Ajouter une ligne", use_container_width=True, key="nc_add"):
+                st.session_state.nouveaux_credits.append({
+                    "uid": str(uuid.uuid4())[:8],
+                    "nom_entite": "", "montant_initial": 0.0,
+                    "montant_rembourse": 0.0, "mensualite": 0.0,
+                    "date_echeance": None, "type_credit": "mensualite_fixe",
+                })
+                st.rerun()
+
+        with col_save:
+            if st.button("💾 Enregistrer tous les crédits", type="primary",
+                         use_container_width=True, key="nc_save",
+                         disabled=len(st.session_state.nouveaux_credits) == 0):
+                succes = 0
+                messages = []
+
+                for l in st.session_state.nouveaux_credits:
+                    nom = l.get("nom_entite", "").strip()
+                    type_c = l.get("type_credit", "mensualite_fixe")
+
+                    if not nom:
+                        messages.append("⚠️ Une ligne n'a pas de nom, ignorée.")
+                        continue
+                    if l["montant_initial"] <= 0:
+                        messages.append(f"⚠️ '{nom}' : montant initial doit être > 0, ignorée.")
+                        continue
+                    if type_c == "mensualite_fixe" and l["mensualite"] <= 0:
+                        messages.append(f"⚠️ '{nom}' : mensualité obligatoire pour ce type, ignorée.")
+                        continue
+
+                    try:
+                        existant = conn.table("credits").select("id").eq("nom_entite", nom).execute()
+                        if existant.data:
+                            messages.append(f"⚠️ '{nom}' existe déjà dans la base, ignorée.")
+                            continue
+
+                        data = {
+                            "nom_entite": nom,
+                            "montant_initial": l["montant_initial"],
+                            "montant_rembourse": l["montant_rembourse"],
+                            "mensualite": l["mensualite"],
+                            "type_credit": type_c,
+                            "saisi_par": nom_user,
+                        }
+                        if l.get("date_echeance"):
+                            data["date_echeance"] = l["date_echeance"].isoformat()
+
+                        conn.table("credits").insert(data).execute()
+                        succes += 1
+                    except Exception as e:
+                        messages.append(f"❌ Erreur sur '{nom}' : {e}")
+
+                if succes > 0:
+                    st.success(f"{succes} crédit(s) ajouté(s) ✅")
+                    st.session_state.nouveaux_credits = []
+                    st.rerun()
+
+                for m in messages:
+                    st.warning(m)
+
+    # ==========================================
+    # SOUS-ONGLET 3 : ARCHIVES
+    # ==========================================
+    with tab_archives:
+        st.markdown("### 📁 Crédits archivés")
+        res_a = conn.table("credits").select("*").eq("archive", True).order("date_archive", desc=True).execute()
+
+        if not res_a.data:
+            st.info("Aucun crédit archivé pour l'instant.")
+        else:
+            for c in res_a.data:
+                initial = float(c["montant_initial"])
+                rembourse = float(c["montant_rembourse"])
+                reste = initial - rembourse
+                pourcentage = (rembourse / initial) * 100 if initial > 0 else 0
+
+                if reste <= 0:
+                    statut = "🟢"
+                    texte_statut = "Totalement remboursé"
+                elif rembourse > 0:
+                    statut = "🟡"
+                    texte_statut = f"Partiellement remboursé ({pourcentage:.0f}%)"
+                else:
+                    statut = "🔴"
+                    texte_statut = "Non remboursé"
+
+                with st.container(border=True):
+                    col1, col2 = st.columns([3, 1])
+                    with col1:
+                        st.subheader(f"{statut} {c['nom_entite']}")
+                        st.caption(f"Statut : **{texte_statut}**")
+                    with col2:
+                        st.metric("Reste dû", f"{max(reste, 0):,.0f} F")
+
+                    col1, col2, col3 = st.columns(3)
+                    col1.write(f"**Montant initial** : {initial:,.0f} F")
+                    col2.write(f"**Déjà remboursé** : {rembourse:,.0f} F")
+                    col3.write(f"**Archivé le** : {str(c.get('date_archive', ''))[:10]}")
+
+                    st.markdown(f"**Motif d'archivage** : _{c.get('motif_archive', 'Non renseigné')}_")
+                    st.progress(min(pourcentage / 100, 1.0), text=f"Progression : {pourcentage:.1f}%")
+
+                    if st.button("↩️ Désarchiver ce crédit", key=f"btn_desarch_{c['id']}"):
+                        conn.table("credits").update({
+                            "archive": False, "motif_archive": None, "date_archive": None,
+                        }).eq("id", c["id"]).execute()
+                        st.success("Crédit désarchivé ✅")
+                        st.rerun()
+
+    # ==========================================
+    # SOUS-ONGLET 4 : BILAN
+    # ==========================================
+    with tab_bilan:
+        st.markdown("### 📊 Bilan des crédits et versements")
+
+        res_all = conn.table("credits").select("*").execute()
+        if not res_all.data:
+            st.info("Aucun crédit.")
+        else:
+            credits_all = res_all.data
+            total_emprunte = sum(float(c["montant_initial"]) for c in credits_all)
+            total_rembourse = sum(float(c["montant_rembourse"]) for c in credits_all)
+            total_restant = total_emprunte - total_rembourse
+
+            c1, c2, c3 = st.columns(3)
+            c1.metric("Total emprunté", f"{total_emprunte:,.0f} F")
+            c2.metric("Total remboursé", f"{total_rembourse:,.0f} F")
+            c3.metric("Reste à payer", f"{total_restant:,.0f} F")
+
+            st.markdown("---")
+            st.markdown("#### Détail par crédit")
+            lignes = []
+            for c in credits_all:
+                ini = float(c["montant_initial"])
+                rem = float(c["montant_rembourse"])
+                reste = ini - rem
+                pct = (rem / ini * 100) if ini > 0 else 0
+                statut = "🟢" if reste <= 0 else ("🟡" if rem > 0 else "🔴")
+                type_c = c.get("type_credit", "mensualite_fixe")
+                icone = {"mensualite_fixe": "📅", "libre": "🔄", "ponctuel": "💥"}.get(type_c, "💳")
+                lignes.append({
+                    "Crédit": f"{icone} {c['nom_entite']}", "Statut": statut,
+                    "Initial (F)": ini, "Remboursé (F)": rem,
+                    "Reste (F)": reste, "% Remboursé": f"{pct:.1f}%",
+                })
+            st.dataframe(pd.DataFrame(lignes), use_container_width=True, hide_index=True)
+
+            st.markdown("---")
+            st.markdown("#### 📋 Historique de tous les versements")
+            res_bq = conn.table("remboursements_banque").select("*").order("date", desc=True).execute()
+            if res_bq.data:
+                df = pd.DataFrame(res_bq.data)
+                df["Justificatif"] = df["document_url"].apply(
+                    lambda u: f'<a href="{u}" target="_blank">📄 Voir</a>' if u else "—")
+                st.write(df[["date", "nom_entite", "montant", "saisi_par", "Justificatif"]]
+                         .rename(columns={"date": "Date", "nom_entite": "Entité",
+                                          "montant": "Montant (F)", "saisi_par": "Saisi par"})
+                         .to_html(escape=False, index=False), unsafe_allow_html=True)
+                st.markdown(f"**Total des versements : {df['montant'].sum():,.0f} F**")
+            else:
+                st.info("Aucun versement enregistré.")
+=============== FICHIER: ./vue_gerant.py ===============
+import streamlit as st
+import pandas as pd
+from datetime import date, timedelta
+from utils import conn
+
+def get_initiales():
+    u = st.session_state.get("utilisateur", {})
+    nom = u.get("nom", "Inconnu") if u else "Inconnu"
+    return "".join([p[0] for p in nom.split()]).upper()[:3]
+
+# ============================================================
+# FONCTION UTILITAIRE : CALCUL DU BILAN POUR UNE PÉRIODE
+# ============================================================
+def calculer_bilan_periode(debut, fin):
+    jours_periode = (fin - debut).days + 1
+    if jours_periode <= 0: return {}
+
+    # 1. RECETTES
+    res_v = conn.table("mouvements_journaliers").select("recette").gte("date", debut.isoformat()).lte("date", fin.isoformat()).execute()
+    recettes = sum(float(r["recette"]) for r in res_v.data) if res_v.data else 0
+
+    # 1.5 ACHATS DE CARBURANT
+    res_a = conn.table("achats").select("montant").eq("type_operation", "reception").gte("date", debut.isoformat()).lte("date", fin.isoformat()).execute()
+    total_achats = sum(float(a["montant"]) for a in res_a.data) if res_a.data else 0
+
+    # 2. CHARGES SAISIES (Fixes et Variables)
+    res_c = conn.table("charges").select("*").lte("date_debut", fin.isoformat()).execute()
+    total_fixes_manuelles = 0
+    total_vars = 0
+    
+    for c in res_c.data:
+        if c["type"] == "fixe":
+            if "salaire" in c["libelle"].lower(): continue
+            if c.get("date_fin") is None or c["date_fin"] >= debut.isoformat():
+                total_fixes_manuelles += float(c["montant"])
+        elif c["type"] == "variable":
+            if debut.isoformat() <= c["date_debut"] <= fin.isoformat():
+                total_vars += float(c["montant"])
+
+    # 3. SALAIRES (Uniquement s'il y a des émargements)
+    jours_ouvres = sum(1 for d in (debut + timedelta(days=i) for i in range(jours_periode)) if d.weekday() < 5)
+    
+    res_em_check = (conn.table("emargements").select("id").gte("date", debut.isoformat()).lte("date", fin.isoformat()).limit(1).execute())
+
+    total_salaires = 0
+    if res_em_check.data:
+        res_emp = conn.table("employes").select("*").eq("actif", True).execute()
+        res_em = conn.table("emargements").select("*").gte("date", debut.isoformat()).lte("date", fin.isoformat()).execute()
+        
+        for emp in res_emp.data:
+            em_emp = [e for e in (res_em.data or []) if e["employe_id"] == emp["id"]]
+            jc = sum(1 for e in em_emp if e["type_journee"] == "journee")
+            dj = sum(1 for e in em_emp if e["type_journee"] == "demi")
+            total_jours = jc + (dj * 0.5)
+            
+            salaire_base = float(emp["salaire_base"])
+            if emp.get("salaire_complet_valide"):
+                salaire_prorata = salaire_base
+            else:
+                salaire_prorata = salaire_base * (total_jours / jours_ouvres) if jours_ouvres > 0 else 0
+            total_salaires += salaire_prorata
+
+    # 4. MOUVEMENTS EMPLOYÉS (Primes, Avances, Pénalités)
+    res_mvt = conn.table("mouvements_employes").select("type, montant").gte("date", debut.isoformat()).lte("date", fin.isoformat()).execute()
+    total_avances = sum(float(m["montant"]) for m in (res_mvt.data or []) if m["type"] == "avance")
+    total_primes = sum(float(m["montant"]) for m in (res_mvt.data or []) if m["type"] == "prime")
+    total_penalites = sum(float(m["montant"]) for m in (res_mvt.data or []) if m["type"] == "penalite")
+
+    # 5. REMBOURSEMENTS
+    res_cred = conn.table("credits").select("mensualite").execute()
+    total_mensualites = sum(float(c["mensualite"]) for c in res_cred.data) if res_cred.data else 0
+    
+    import calendar
+    jours_dans_le_mois = calendar.monthrange(fin.year, fin.month)[1]
+    total_remboursements = total_mensualites * (jours_periode / jours_dans_le_mois)
+
+    # CALCUL FINAL
+    depenses_fixes = total_fixes_manuelles + total_salaires + total_remboursements + total_primes - total_avances - total_penalites
+    depenses_totales = total_achats + depenses_fixes + total_vars
+    benefice = recettes - depenses_totales
+
+    return {
+        "recettes": recettes, "depenses_totales": depenses_totales,
+        "depenses_fixes": depenses_fixes, "depenses_vars": total_vars,
+        "benefice": benefice, "salaires": total_salaires,
+        "remboursements": total_remboursements
+    }
+
+    
+# ============================================================
+# ONGLET 1 — SYNTHÈSE (DASHBOARD)
+# ============================================================
+def onglet_synthese():
+    st.subheader("🏠 Tableau de bord - Synthèse")
+    st.caption("Vue d'ensemble des performances de la station.")
+
+    today = date.today()
+    debut_mois_actuel = today.replace(day=1)
+    
+    fin_mois_precedent = debut_mois_actuel - timedelta(days=1)
+    debut_mois_precedent = fin_mois_precedent.replace(day=1)
+
+    bilan_actuel = calculer_bilan_periode(debut_mois_actuel, today)
+    bilan_precedent = calculer_bilan_periode(debut_mois_precedent, fin_mois_precedent)
+
+    st.markdown("### 💰 Finances")
+    c1, c2, c3, c4 = st.columns(4)
+    c1.metric("Bénéfice (Mois en cours)", f"{bilan_actuel.get('benefice', 0):,.0f} F")
+    
+    delta_benef = bilan_actuel.get('benefice', 0) - bilan_precedent.get('benefice', 0)
+    c2.metric("Bénéfice (Mois passé)", f"{bilan_precedent.get('benefice', 0):,.0f} F", 
+              delta=f"{delta_benef:,.0f} F vs passé", delta_color="normal")
+    
+    deficit_passe = bilan_precedent.get('benefice', 0) if bilan_precedent.get('benefice', 0) < 0 else 0
+    c3.metric("Déficit (Mois passé)", f"{deficit_passe:,.0f} F", delta_color="inverse")
+    
+    c4.metric("Recettes (Mois en cours)", f"{bilan_actuel.get('recettes', 0):,.0f} F")
+
+    st.markdown("---")
+
+    st.markdown("### ⚠️ Alertes Opérationnelles")
+    
+    res_emp = conn.table("employes").select("id").eq("actif", True).execute()
+    nb_employes = len(res_emp.data) if res_emp.data else 0
+    
+    res_em = conn.table("emargements").select("employe_id").gte("date", debut_mois_actuel.isoformat()).lte("date", today.isoformat()).execute()
+    
+    jours_ouvres = sum(1 for d in (debut_mois_actuel + timedelta(days=i) for i in range((today - debut_mois_actuel).days + 1)) if d.weekday() < 5)
+    presences_theoriques = nb_employes * jours_ouvres
+    presences_reelles = len(res_em.data) if res_em.data else 0
+    absences = presences_theoriques - presences_reelles
+
+    res_cuves = conn.table("mouvements_journaliers").select("date, perte").gte("date", debut_mois_actuel.isoformat()).lte("date", today.isoformat()).execute()
+    pertes_data = [c for c in (res_cuves.data or []) if c.get("perte") is not None and c["perte"] < 0]
+    nb_erreurs_cuves = len(pertes_data)
+    total_litres_perdus = sum(abs(float(c["perte"])) for c in pertes_data)
+
+    c1, c2, c3 = st.columns(3)
+    c1.metric("Absences (Mois en cours)", f"{absences} jours-homme")
+    c2.metric("Erreurs de Cuves", f"{nb_erreurs_cuves} cas")
+    c3.metric("Litres Perdus", f"{total_litres_perdus:,.0f} L")
+
+    st.markdown("---")
+
+    st.markdown("### 📈 Évolution sur 6 mois")
+    
+    labels = []
+    recettes_hist = []
+    depenses_hist = []
+    
+    for i in range(5, -1, -1):
+        m = today.month - i
+        y = today.year
+        while m <= 0:
+            m += 12
+            y -= 1
+        d_debut = date(y, m, 1)
+        if m == 12: d_fin = date(y+1, 1, 1) - timedelta(days=1)
+        else: d_fin = date(y, m+1, 1) - timedelta(days=1)
+        
+        if d_fin > today: d_fin = today
+        
+        b = calculer_bilan_periode(d_debut, d_fin)
+        labels.append(d_debut.strftime("%b %y"))
+        recettes_hist.append(b.get("recettes", 0))
+        depenses_hist.append(b.get("depenses_totales", 0))
+
+    df_chart = pd.DataFrame({
+        "Recettes": recettes_hist,
+        "Dépenses": depenses_hist
+    }, index=labels)
+    
+    st.bar_chart(df_chart)
+
+
+# ============================================================
+# ONGLET 2 — VENTES & ANALYSES
+# ============================================================
+def onglet_ventes():
+    st.subheader("📊 Ventes & Analyses")
+    col1, col2 = st.columns(2)
+    with col1: debut = st.date_input("Du", value=date.today() - timedelta(days=7), key="pomp_debut")
+    with col2: fin = st.date_input("Au", value=date.today(), key="pomp_fin")
+
+    result = (conn.table("ventes_pompe").select("*")
+              .gte("horodatage", f"{debut.isoformat()}T00:00:00")
+              .lte("horodatage", f"{fin.isoformat()}T23:59:59")
+              .execute())
+
+    if not result.data:
+        st.info("Aucune vente sur cette période.")
+        return
+
+    df = pd.DataFrame(result.data)
+    df["horodatage"] = pd.to_datetime(df["horodatage"])
+    df["jour"] = df["horodatage"].dt.date
+    carburants = {c["id"]: c["nom"] for c in conn.table("carburants").select("id,nom").execute().data}
+    df["carburant"] = df["carburant_id"].map(carburants)
+
+    c1, c2, c3 = st.columns(3)
+    c1.metric("Litres vendus", f"{df['litres'].sum():,.0f} L")
+    c2.metric("Chiffre d'affaires", f"{df['montant'].sum():,.0f} F")
+    c3.metric("Nb Transactions", len(df))
+
+    par_jour = df.groupby("jour").agg(litres=("litres", "sum"), recette=("montant", "sum")).reset_index()
+    st.line_chart(par_jour.set_index("jour")[["litres", "recette"]])
+
+    st.markdown("**Détail par carburant**")
+    st.dataframe(df.groupby("carburant").agg(nb_ventes=("id", "count"), litres=("litres", "sum"), recette=("montant", "sum")), use_container_width=True)
+
+    st.markdown("**Détail par pompe**")
+    if "pompe" in df.columns and df["pompe"].notna().any():
+        df["pompe"] = df["pompe"].fillna(0).astype(int)
+        st.dataframe(df.groupby("pompe").agg(nb_ventes=("id", "count"), litres=("litres", "sum"), recette=("montant", "sum")), use_container_width=True)
+
+
+# ============================================================
+# ONGLET 3 — BILANS VALIDÉS
+# ============================================================
+def onglet_bilans():
+    st.subheader("⚖️ Historique des Bilans")
+    res_b = conn.table("bilans_mensuels").select("*").order("date_generation", desc=True).execute()
+    
+    if not res_b.data:
+        st.info("Aucun bilan validé pour l'instant.")
+        return
+        
+    for b in res_b.data:
+        with st.expander(f"Bilan de {b['mois']} (généré le {b['date_generation'][:10]}) - Par {b.get('saisi_par', '?')}"):
+            c1, c2, c3 = st.columns(3)
+            c1.metric("Recettes", f"{b['total_recettes']:,.0f} F")
+            c2.metric("Dépenses", f"{b['total_charges_fixes'] + b['total_charges_variables'] + b['total_salaires'] + b['total_remboursements']:,.0f} F")
+            
+            if b['benefice_net'] >= 0:
+                c3.metric("Bénéfice", f"{b['benefice_net']:,.0f} F")
+            else:
+                c3.metric("Perte", f"{b['benefice_net']:,.0f} F")
+            st.json(b["details_json"])
+
+
+# ============================================================
+# ONGLET 4 — CHARGES
+# ============================================================
+def onglet_charges():
+    st.subheader("💰 Analyse des Charges")
+    
+    mois = st.date_input("Mois", value=date.today(), key="gerant_charges_mois")
+    debut = mois.replace(day=1)
+    fin = (debut + timedelta(days=32)).replace(day=1) - timedelta(days=1)
+
+    res = conn.table("charges").select("*").lte("date_debut", fin.isoformat()).execute()
+    
+    if not res.data:
+        st.info("Aucune charge enregistrée pour ce mois.")
+        return
+
+    charges_fixes = []
+    charges_vars = []
+
+    for c in res.data:
+        if c.get("date_fin") is None or c["date_fin"] >= debut.isoformat():
+            if c["type"] == "fixe":
+                charges_fixes.append(c)
+            elif c["type"] == "variable" and debut.isoformat() <= c["date_debut"] <= fin.isoformat():
+                charges_vars.append(c)
+
+    c1, c2 = st.columns(2)
+    c1.metric("Total Charges Fixes", f"{sum(float(c['montant']) for c in charges_fixes):,.0f} F")
+    c2.metric("Total Charges Variables", f"{sum(float(c['montant']) for c in charges_vars):,.0f} F")
+
+    if charges_fixes:
+        st.markdown("#### 🔒 Détail des charges fixes")
+        df_f = pd.DataFrame(charges_fixes)[["libelle", "montant", "date_debut", "date_fin"]]
+        st.dataframe(df_f.rename(columns={"libelle": "Libellé", "montant": "Montant (F)", "date_debut": "Début", "date_fin": "Fin"}), use_container_width=True, hide_index=True)
+
+    if charges_vars:
+        st.markdown("#### 🔄 Détail des charges variables")
+        df_v = pd.DataFrame(charges_vars)[["libelle", "montant", "date_debut"]]
+        st.dataframe(df_v.rename(columns={"libelle": "Libellé", "montant": "Montant (F)", "date_debut": "Date"}), use_container_width=True, hide_index=True)
+
+
+# ============================================================
+# ONGLET 5 — EMPLOYÉS
+# ============================================================
+def onglet_employes():
+    st.subheader("👥 Suivi des Employés")
+    
+    today = date.today()
+    debut_mois = today.replace(day=1)
+    
+    res_emp = conn.table("employes").select("*").eq("actif", True).execute()
+    res_em = conn.table("emargements").select("*").gte("date", debut_mois.isoformat()).lte("date", today.isoformat()).execute()
+    
+    if not res_emp.data:
+        st.info("Aucun employé actif.")
+        return
+
+    st.markdown("### Absences (Mois en cours)")
+    
+    lignes = []
+    for emp in res_emp.data:
+        em_emp = [e for e in (res_em.data or []) if e["employe_id"] == emp["id"]]
+        jc = sum(1 for e in em_emp if e["type_journee"] == "journee")
+        dj = sum(1 for e in em_emp if e["type_journee"] == "demi")
+        total_jours = jc + (dj * 0.5)
+        
+        jours_ouvres = sum(1 for d in (debut_mois + timedelta(days=i) for i in range((today - debut_mois).days + 1)) if d.weekday() < 5)
+        absences = jours_ouvres - total_jours
+        
+        lignes.append({
+            "Employé": emp["nom"],
+            "Salaire Base": emp["salaire_base"],
+            "Présences": total_jours,
+            "Absences": absences,
+            "Salaire complet coché": emp.get("salaire_complet_valide", False)
+        })
+        
+    df = pd.DataFrame(lignes)
+    st.dataframe(df, use_container_width=True, hide_index=True)
+
+
+# ============================================================
+# ONGLET 6 — COMPARATIF
+# ============================================================
+def onglet_comparatif():
+    st.subheader("🔍 Comparatif Pompistes vs Comptable")
+    col1, col2 = st.columns(2)
+    with col1: debut = st.date_input("Du", value=date.today() - timedelta(days=7), key="comp_debut")
+    with col2: fin = st.date_input("Au", value=date.today(), key="comp_fin")
+
+    res_p = conn.table("ventes_pompe").select("*").gte("horodatage", f"{debut.isoformat()}T00:00:00").lte("horodatage", f"{fin.isoformat()}T23:59:59").execute()
+    df_p = pd.DataFrame(res_p.data) if res_p.data else pd.DataFrame()
+
+    res_c = conn.table("mouvements_journaliers").select("*").gte("date", debut.isoformat()).lte("date", fin.isoformat()).execute()
+    df_c = pd.DataFrame(res_c.data) if res_c.data else pd.DataFrame()
+
+    litres_pompiste = df_p["litres"].sum() if not df_p.empty else 0
+    recette_pompiste = df_p["montant"].sum() if not df_p.empty else 0
+    litres_comptable = df_c["ventes"].sum() if not df_c.empty else 0
+    recette_comptable = df_c["recette"].sum() if not df_c.empty else 0
+
+    col1, col2, col3 = st.columns(3)
+    col1.metric("Litres — Pompistes", f"{litres_pompiste:,.0f} L")
+    col2.metric("Litres — Comptable", f"{litres_comptable:,.0f} L")
+    delta_l = litres_comptable - litres_pompiste
+    col3.metric("Écart litres", f"{delta_l:,.0f} L")
+
+    col1, col2, col3 = st.columns(3)
+    col1.metric("Recette — Pompistes", f"{recette_pompiste:,.0f} F")
+    col2.metric("Recette — Comptable", f"{recette_comptable:,.0f} F")
+    delta_r = recette_comptable - recette_pompiste
+    col3.metric("Écart recette", f"{delta_r:,.0f} F")
+
+    if not df_p.empty and not df_c.empty:
+        df_p["jour"] = pd.to_datetime(df_p["horodatage"]).dt.date
+        par_jour_p = df_p.groupby("jour").agg(litres_pompiste=("litres", "sum"), recette_pompiste=("montant", "sum")).reset_index()
+        df_c["jour"] = pd.to_datetime(df_c["date"]).dt.date
+        par_jour_c = df_c.groupby("jour").agg(litres_comptable=("ventes", "sum"), recette_comptable=("recette", "sum")).reset_index()
+        merge = pd.merge(par_jour_p, par_jour_c, on="jour", how="outer").fillna(0)
+        st.dataframe(merge, use_container_width=True)
+
+
+# ============================================================
+# FONCTION PRINCIPALE
+# ============================================================
+def afficher():
+    st.header("📊 Tableau de bord (Gérant)")
+
+    tab1, tab2, tab3, tab4, tab5, tab6 = st.tabs([
+        "🏠 Synthèse",
+        "📊 Ventes & Analyses",
+        "⚖️ Bilans Validés",
+        "💰 Charges",
+        "👥 Employés",
+        "🔍 Comparatif",
+    ])
+    
+    with tab1: onglet_synthese()
+    with tab2: onglet_ventes()
+    with tab3: onglet_bilans()
+    with tab4: onglet_charges()
+    with tab5: onglet_employes()
+    with tab6: onglet_comparatif()
+=============== FICHIER: ./cookies_helper.py ===============
+import streamlit as st
+import extra_streamlit_components as stx
+
+COOKIE_NAME = "station_user_email"
+COOKIE_DURATION_DAYS = 30
+
+
+def get_cookie_manager():
+    """Retourne le CookieManager (une seule instance par session)."""
+    if "cookie_manager_instance" not in st.session_state:
+        st.session_state.cookie_manager_instance = stx.CookieManager(
+            key="global_cookie_manager"
+        )
+    return st.session_state.cookie_manager_instance
+
+
+def get_user_email_from_anywhere():
+    """
+    Cherche l'email de l'utilisateur dans cet ordre :
+    1. Cookie (persistant après F5)
+    2. Query params (backup, non filtré par Streamlit Cloud)
+    Retourne l'email ou None.
+    """
+    # 1. Essayer le cookie
+    try:
+        cm = get_cookie_manager()
+        if cm.ready():
+            email = cm.get(COOKIE_NAME)
+            if email:
+                return email
+    except Exception:
+        pass
+
+    # 2. Fallback : query params (URL)
+    try:
+        email = st.query_params.get("user")
+        if email:
+            return email
+    except Exception:
+        pass
+
+    return None
+
+
+def save_user_email(email):
+    """Sauvegarde l'email dans le cookie ET dans les query params."""
+    # Cookie
+    try:
+        cm = get_cookie_manager()
+        cm.set(
+            COOKIE_NAME,
+            email,
+            expires_at=None,  # Session cookie (ou définir une date)
+            max_age=COOKIE_DURATION_DAYS * 24 * 60 * 60,  # 30 jours
+            key="set_cookie_login",
+        )
+    except Exception:
+        pass
+
+    # Query params (backup)
+    try:
+        st.query_params["user"] = email
+    except Exception:
+        pass
+
+
+def clear_user_email():
+    """Supprime l'email du cookie et des query params."""
+    try:
+        cm = get_cookie_manager()
+        cm.delete(COOKIE_NAME, key="del_cookie_logout")
+    except Exception:
+        pass
+
+    try:
+        if "user" in st.query_params:
+            del st.query_params["user"]
+    except Exception:
+        pass
+=============== FICHIER: ./vue_prix.py ===============
+import streamlit as st
+import pandas as pd
+from datetime import date, timedelta
+from utils import conn, get_carburants, log_audit
+
+
+def afficher():
+    st.header("💵 Prix carburants")
+    st.caption("Gérez ici les prix de vente des carburants. "
+               "Chaque changement est historisé et n'affecte que "
+               "les saisies futures.")
+
+    carburants = get_carburants()
+    noms = [c["nom"] for c in carburants]
+
+    # === Prix actuel pour chaque carburant ===
+    st.markdown("### 📊 Prix en vigueur aujourd'hui")
+    cols = st.columns(len(carburants))
+    for i, c in enumerate(carburants):
+        res = (conn.table("prix_historique")
+               .select("*")
+               .eq("carburant_id", c["id"])
+               .lte("date_debut", date.today().isoformat())
+               .or_(f"date_fin.is.null,date_fin.gte.{date.today().isoformat()}")
+               .order("date_debut", desc=True)
+               .limit(1)
+               .execute())
+        with cols[i]:
+            if res.data:
+                p = res.data[0]
+                st.metric(c["nom"], f"{p['prix_vente']:,.0f} F/L")
+                if p.get("date_debut"):
+                    st.caption(f"Depuis le {p['date_debut']}")
+            else:
+                st.metric(c["nom"], f"{c['prix_vente_actuel']:,.0f} F/L")
+                st.caption("Prix par défaut")
+
+    st.markdown("---")
+
+    # === Formulaire d'ajout ===
+    st.markdown("### ➕ Définir un nouveau prix")
+
+    with st.form("form_prix"):
+        col1, col2 = st.columns(2)
+        with col1:
+            carburant_nom = st.selectbox("Carburant", noms, key="prix_carb")
+            date_debut = st.date_input(
+                "À partir du", value=date.today(), key="prix_date_debut"
+            )
+            duree = st.selectbox(
+                "Durée",
+                ["Jusqu'à nouvel ordre", "1 semaine", "2 semaines",
+                 "3 semaines", "1 mois", "Date de fin personnalisée"],
+                key="prix_duree"
+            )
+        with col2:
+            prix_vente = st.number_input(
+                "Nouveau prix de vente (F/L)",
+                min_value=0.0, step=10.0, value=750.0,
+                key="prix_vente_new"
+            )
+            prix_achat = st.number_input(
+                "Prix d'achat (F/L) — optionnel",
+                min_value=0.0, step=10.0, value=0.0,
+                key="prix_achat_new"
+            )
+            notes = st.text_input("Notes (optionnel)", key="prix_notes")
+
+        # Calcul de la date de fin
+        date_fin = None
+        if duree == "1 semaine":
+            date_fin = date_debut + timedelta(days=6)
+        elif duree == "2 semaines":
+            date_fin = date_debut + timedelta(days=13)
+        elif duree == "3 semaines":
+            date_fin = date_debut + timedelta(days=20)
+        elif duree == "1 mois":
+            date_fin = date_debut + timedelta(days=29)
+        elif duree == "Date de fin personnalisée":
+            date_fin = st.date_input(
+                "Date de fin", value=date_debut + timedelta(days=6),
+                key="prix_date_fin_custom"
+            )
+        # Sinon : "Jusqu'à nouvel ordre" → date_fin reste None
+
+        submit = st.form_submit_button("✅ Valider le nouveau prix",
+                                       use_container_width=True)
+
+        if submit:
+            if prix_vente <= 0:
+                st.error("Le prix de vente doit être supérieur à 0.")
+            else:
+                try:
+                    c = next(x for x in carburants if x["nom"] == carburant_nom)
+
+                    # 1. Fermer la période en cours (si elle est encore ouverte)
+                    ouverte = (conn.table("prix_historique")
+                               .select("*")
+                               .eq("carburant_id", c["id"])
+                               .is_("date_fin", "null")
+                               .execute())
+                    for p in (ouverte.data or []):
+                        veille = date_debut - timedelta(days=1)
+                        conn.table("prix_historique").update({
+                            "date_fin": veille.isoformat()
+                        }).eq("id", p["id"]).execute()
+
+                    # 2. Insérer la nouvelle période
+                    utilisateur = st.session_state.get("utilisateur", {})
+                    nom_user = utilisateur.get("nom", "inconnu") if utilisateur else "inconnu"
+
+                    conn.table("prix_historique").insert({
+                        "carburant_id": c["id"],
+                        "date_debut": date_debut.isoformat(),
+                        "date_fin": date_fin.isoformat() if date_fin else None,
+                        "prix_vente": prix_vente,
+                        "prix_achat": prix_achat if prix_achat > 0 else None,
+                        "saisi_par": nom_user,
+                        "notes": notes or None,
+                    }).execute()
+
+                    # 3. Mettre à jour le prix actuel du carburant (cache)
+                    conn.table("carburants").update({
+                        "prix_vente_actuel": prix_vente,
+                    }).eq("id", c["id"]).execute()
+
+                    # 4. Log audit
+                    log_audit(
+                        utilisateur=nom_user,
+                        table_cible="prix_historique",
+                        ligne_id=c["id"],
+                        action="creation",
+                        ancienne={"prix": c["prix_vente_actuel"]},
+                        nouvelle={
+                            "prix": prix_vente,
+                            "date_debut": date_debut.isoformat(),
+                            "date_fin": date_fin.isoformat() if date_fin else None,
+                        },
+                    )
+
+                    st.success(f"Prix {carburant_nom} mis à jour à {prix_vente:,.0f} F/L ✅")
+                    st.rerun()
+
+                except Exception as e:
+                    st.error(f"Erreur : {e}")
+
+    st.markdown("---")
+
+    # === Historique complet ===
+    st.markdown("### 📜 Historique des prix")
+
+    hist = (conn.table("prix_historique")
+            .select("*")
+            .order("date_debut", desc=True)
+            .execute())
+
+    if hist.data:
+        df = pd.DataFrame(hist.data)
+        carburants_map = {c["id"]: c["nom"] for c in carburants}
+        df["carburant"] = df["carburant_id"].map(carburants_map)
+        df = df[["carburant", "date_debut", "date_fin", "prix_vente",
+                 "prix_achat", "saisi_par", "notes"]]
+        df = df.rename(columns={
+            "carburant": "Carburant",
+            "date_debut": "Du",
+            "date_fin": "Au",
+            "prix_vente": "Prix vente",
+            "prix_achat": "Prix achat",
+            "saisi_par": "Modifié par",
+            "notes": "Notes",
+        })
+        st.dataframe(df, use_container_width=True, hide_index=True)
+    else:
+        st.info("Aucun historique de prix pour l'instant.")
+=============== FICHIER: ./vue_pompiste.py ===============
+import streamlit as st
+from datetime import datetime, date
+from fpdf import FPDF
+from utils import conn, get_carburants
+
+# ============================================================
+# TAUX DE CHANGE (modifiables si besoin)
+# ============================================================
+TAUX_EUR_KMF = 491.96775   # 1 EUR = 491,96775 KMF
+TAUX_USD_KMF = 439.18      # 1 USD ≈ 439,18 KMF (référence Wise oct. 2026)
+
+DEVISES = ["KMF (F)", "EUR (€)", "USD ($)"]
+
+
+def convertir_en_kmf(montant, devise):
+    """Convertit un montant (dans la devise choisie) en KMF."""
+    if devise.startswith("EUR"):
+        return montant * TAUX_EUR_KMF
+    if devise.startswith("USD"):
+        return montant * TAUX_USD_KMF
+    return montant  # KMF
+
+
+def convertir_depuis_kmf(montant_kmf, devise):
+    """Convertit un montant en KMF vers la devise choisie."""
+    if devise.startswith("EUR"):
+        return montant_kmf / TAUX_EUR_KMF
+    if devise.startswith("USD"):
+        return montant_kmf / TAUX_USD_KMF
+    return montant_kmf
+
+
+def formater_montant(montant, devise):
+    """Formate l'affichage selon la devise (0 décimale pour KMF, 2 pour EUR/USD)."""
+    if devise.startswith("KMF"):
+        return f"{montant:,.0f} F"
+    if devise.startswith("EUR"):
+        return f"{montant:,.2f} €"
+    return f"{montant:,.2f} $"
+
+
+# ============================================================
+# Génération PDF — Facture multi-lignes
+# ============================================================
+def generer_pdf_facture_multi(data):
+    pdf = FPDF()
+    pdf.add_page()
+
+    pdf.set_font("Helvetica", "B", 16)
+    pdf.cell(0, 10, "Filling Sarl", ln=True, align="C")
+    pdf.set_font("Helvetica", "I", 10)
+    pdf.cell(0, 6, "La qualite, notre exigence", ln=True, align="C")
+    pdf.ln(5)
+
+    pdf.set_font("Helvetica", "", 10)
+    pdf.cell(0, 6, f"Date : {data['date_heure']}", ln=True)
+    pdf.cell(0, 6, f"N° facture : {data['numero']}", ln=True)
+    if data.get("reference_client"):
+        pdf.cell(0, 6, f"Reference client : {data['reference_client']}", ln=True)
+    pdf.ln(3)
+
+    if data.get("client_nom") or data.get("client_societe"):
+        pdf.set_font("Helvetica", "B", 11)
+        pdf.cell(0, 6, "Client :", ln=True)
+        pdf.set_font("Helvetica", "", 10)
+        if data.get("client_nom"):
+            pdf.cell(0, 6, f"  Nom : {data['client_nom']}", ln=True)
+        if data.get("client_societe"):
+            pdf.cell(0, 6, f"  Societe : {data['client_societe']}", ln=True)
+        if data.get("client_adresse"):
+            pdf.cell(0, 6, f"  Adresse : {data['client_adresse']}", ln=True)
+        if data.get("client_telephone"):
+            pdf.cell(0, 6, f"  Telephone : {data['client_telephone']}", ln=True)
+        pdf.ln(3)
+
+    if data.get("vendeur"):
+        pdf.set_font("Helvetica", "", 10)
+        pdf.cell(0, 6, f"Vendeur : {data['vendeur']} ({data.get('poste', '')})", ln=True)
+        pdf.ln(3)
+
+    pdf.set_font("Helvetica", "B", 10)
+    pdf.cell(30, 8, "Qte", border=1)
+    pdf.cell(90, 8, "Description", border=1)
+    pdf.cell(35, 8, "Prix unit.", border=1)
+    pdf.cell(0, 8, "Total", border=1, ln=True)
+
+    pdf.set_font("Helvetica", "", 10)
+    for ligne in data["lignes"]:
+        pdf.cell(30, 8, f"{ligne['quantite']:.2f}", border=1)
+        pdf.cell(90, 8, ligne["description"], border=1)
+        pdf.cell(35, 8, f"{ligne['prix_unitaire']:,.0f}", border=1)
+        pdf.cell(0, 8, f"{ligne['total_ligne']:,.0f}", border=1, ln=True)
+
+    pdf.ln(3)
+
+    pdf.set_font("Helvetica", "", 10)
+    pdf.cell(120, 8, "", border=0)
+    pdf.cell(35, 8, "Sous-total", border=1)
+    pdf.cell(0, 8, f"{data['sous_total']:,.0f} F", border=1, ln=True)
+
+    if data.get("tva", 0) > 0:
+        pdf.cell(120, 8, "", border=0)
+        pdf.cell(35, 8, f"TVA ({data.get('taux_tva', 0)}%)", border=1)
+        pdf.cell(0, 8, f"{data['tva']:,.0f} F", border=1, ln=True)
+
+    pdf.set_font("Helvetica", "B", 11)
+    pdf.cell(120, 8, "", border=0)
+    pdf.cell(35, 8, "Total", border=1)
+    pdf.cell(0, 8, f"{data['total']:,.0f} F", border=1, ln=True)
+
+    pdf.ln(5)
+    pdf.set_font("Helvetica", "I", 9)
+    pdf.cell(0, 6, "Veuillez libeller tous les cheques a l'ordre de Filling Sarl", ln=True)
+    pdf.cell(0, 6, "Nous vous remercions de votre confiance !", ln=True)
+    pdf.ln(3)
+    pdf.set_font("Helvetica", "", 8)
+    pdf.cell(0, 5, "Immeuble Filling, Moroni - Union des Comores", ln=True)
+    pdf.cell(0, 5, "Telephone : +269 332 01 04 - Mail : mahamoudkalia@gmail.com", ln=True)
+
+    return bytes(pdf.output())
+
+
+# ============================================================
+# Onglet 1 — Vente rapide (version multi-devises)
+# ============================================================
+def onglet_vente_rapide():
+    st.subheader("Vente rapide")
+
+    if "pompes_data" not in st.session_state:
+        st.session_state.pompes_data = {
+            p: {
+                "carburant": "Essence",
+                "mode": "Montant → Litres",
+                "montant": 0.0,
+                "devise_montant": "KMF (F)",
+                "litres": 0.0,
+                "billet": 0.0,
+                "devise_billet": "KMF (F)",
+                "devise_monnaie": "KMF (F)",
+                "matricule": "",
+                "nom_client": "",
+                "ticket": None,
+            } for p in [1, 2, 3, 4]
+        }
+
+    pompe = st.radio("Pompe active", [1, 2, 3, 4], horizontal=True, key="pompe_active")
+    st.caption(f"Vous travaillez sur la **pompe n°{pompe}**")
+    st.markdown("---")
+
+    data = st.session_state.pompes_data[pompe]
+
+    if data["ticket"] is not None:
+        ticket = data["ticket"]
+        st.success(f"Vente enregistrée (pompe n°{pompe}). Ticket n° {ticket['numero']}")
+
+        col1, col2 = st.columns(2)
+        with col1:
+            if ticket.get("nom_client"):
+                message = (
+                    f"Bonjour {ticket['nom_client']}, voici votre facture "
+                    f"n° {ticket['numero']} d'un montant de "
+                    f"{ticket['montant']:,.0f} F. Merci de votre confiance."
+                )
+                st.link_button(
+                    "📱 Envoyer WhatsApp",
+                    f"https://wa.me/?text={message.replace(' ', '%20')}",
+                    use_container_width=True,
+                )
+            else:
+                st.caption("Ajoutez un nom client pour activer WhatsApp")
+        with col2:
+            if st.button("✅ Marquer comme envoyé", use_container_width=True,
+                         key=f"marq_{pompe}_{ticket['numero']}"):
+                conn.table("ventes_pompe").update({
+                    "envoye": True, "envoye_par": "pompiste",
+                }).eq("numero_ticket", ticket["numero"]).execute()
+                st.success("Marquée comme envoyée")
+
+        st.code(ticket["texte"])
+
+        col1, col2 = st.columns(2)
+        with col1:
+            if st.button("🔄 Nouvelle vente sur cette pompe", type="primary",
+                         use_container_width=True, key=f"nv_{pompe}"):
+                st.session_state.pompes_data[pompe] = {
+                    "carburant": "Essence",
+                    "mode": "Montant → Litres",
+                    "montant": 0.0,
+                    "devise_montant": "KMF (F)",
+                    "litres": 0.0,
+                    "billet": 0.0,
+                    "devise_billet": "KMF (F)",
+                    "devise_monnaie": "KMF (F)",
+                    "matricule": "",
+                    "nom_client": "",
+                    "ticket": None,
+                }
+                st.rerun()
+        with col2:
+            if st.button("❌ Fermer le ticket", use_container_width=True,
+                         key=f"ferm_{pompe}"):
+                st.session_state.pompes_data[pompe]["ticket"] = None
+                st.rerun()
+        return
+
+    carburants = get_carburants()
+    noms = [c["nom"] for c in carburants]
+    try:
+        index_carb = noms.index(data["carburant"])
+    except ValueError:
+        index_carb = 0
+
+    choix = st.radio("Carburant", noms, index=index_carb, horizontal=True,
+                     key=f"carb_{pompe}")
+    data["carburant"] = choix
+    c = next(x for x in carburants if x["nom"] == choix)
+    prix = float(c["prix_vente_actuel"])
+    st.caption(f"Prix du jour : {prix:.0f} F/L")
+
+    modes = ["Montant → Litres", "Litres → Prix"]
+    try:
+        index_mode = modes.index(data["mode"])
+    except ValueError:
+        index_mode = 0
+
+    mode = st.radio("Mode", modes, index=index_mode, horizontal=True,
+                    key=f"mode_{pompe}")
+    data["mode"] = mode
+
+    montant_kmf = 0.0
+
+    if mode == "Montant → Litres":
+        col_dev, col_val = st.columns([1, 2])
+        with col_dev:
+            devise_montant = st.selectbox(
+                "Devise",
+                DEVISES,
+                index=DEVISES.index(data["devise_montant"]),
+                key=f"dev_montant_{pompe}",
+            )
+            data["devise_montant"] = devise_montant
+        with col_val:
+            montant = st.number_input(
+                "Montant donné par le client",
+                min_value=0.0,
+                step=100.0 if devise_montant.startswith("KMF") else 1.0,
+                value=float(data["montant"]),
+                key=f"montant_{pompe}",
+            )
+            data["montant"] = montant
+
+        montant_kmf = convertir_en_kmf(montant, devise_montant)
+        if not devise_montant.startswith("KMF"):
+            st.caption(f"≈ {montant_kmf:,.0f} F")
+
+        litres = montant_kmf / prix if prix > 0 else 0
+        st.metric("Litres à servir", f"{litres:.2f} L")
+
+    else:
+        litres = st.number_input(
+            "Litres demandés",
+            min_value=0.0,
+            step=1.0,
+            value=float(data["litres"]),
+            key=f"litres_{pompe}",
+        )
+        data["litres"] = litres
+        montant_kmf = litres * prix
+        st.metric("Montant à payer", f"{montant_kmf:,.0f} F")
+
+    st.markdown("### Billet reçu")
+    col_b1, col_b2 = st.columns([1, 2])
+    with col_b1:
+        devise_billet = st.selectbox(
+            "Devise billet",
+            DEVISES,
+            index=DEVISES.index(data["devise_billet"]),
+            key=f"dev_billet_{pompe}",
+        )
+        data["devise_billet"] = devise_billet
+    with col_b2:
+        billet = st.number_input(
+            "Montant reçu",
+            min_value=0.0,
+            step=100.0 if devise_billet.startswith("KMF") else 1.0,
+            value=float(data["billet"]),
+            key=f"billet_{pompe}",
+        )
+        data["billet"] = billet
+
+    billet_kmf = convertir_en_kmf(billet, devise_billet)
+    if not devise_billet.startswith("KMF"):
+        st.caption(f"≈ {billet_kmf:,.0f} F")
+
+    monnaie_kmf = billet_kmf - montant_kmf
+
+    if billet_kmf > 0:
+        if monnaie_kmf < 0:
+            manque_kmf = abs(monnaie_kmf)
+            st.error("❌ Billet insuffisant.")
+            st.markdown(f"**Il manque : {formater_montant(manque_kmf, devise_billet)}**")
+            st.caption(
+                f"Équivalent : "
+                f"{formater_montant(manque_kmf, 'KMF (F)')} | "
+                f"{formater_montant(convertir_depuis_kmf(manque_kmf, 'EUR (€)'), 'EUR (€)')} | "
+                f"{formater_montant(convertir_depuis_kmf(manque_kmf, 'USD ($)'), 'USD ($)')}"
+            )
+        else:
+            devise_monnaie = st.selectbox(
+                "Rendre la monnaie en",
+                DEVISES,
+                index=DEVISES.index(data["devise_monnaie"]),
+                key=f"dev_monnaie_{pompe}",
+            )
+            data["devise_monnaie"] = devise_monnaie
+
+            # Affichage principal
+            monnaie_affichee = convertir_depuis_kmf(monnaie_kmf, devise_monnaie)
+            st.success(f"💰 Monnaie à rendre : {formater_montant(monnaie_affichee, devise_monnaie)}")
+            
+            # Affichage des équivalents dans toutes les devises
+            eq_kmf = formater_montant(monnaie_kmf, "KMF (F)")
+            eq_eur = formater_montant(convertir_depuis_kmf(monnaie_kmf, "EUR (€)"), "EUR (€)")
+            eq_usd = formater_montant(convertir_depuis_kmf(monnaie_kmf, "USD ($)"), "USD ($)")
+            
+            st.markdown(f"**Équivalents :** {eq_kmf} | {eq_eur} | {eq_usd}")
+
+    st.subheader("Informations client (optionnel)")
+    col_a, col_b = st.columns(2)
+    with col_a:
+        matricule = st.text_input("Matricule du véhicule", value=data["matricule"],
+                                  key=f"mat_{pompe}")
+        data["matricule"] = matricule
+    with col_b:
+        nom_client = st.text_input("Nom du client", value=data["nom_client"],
+                                   key=f"nom_{pompe}")
+        data["nom_client"] = nom_client
+
+    if st.button("✅ Valider la vente", type="primary",
+                 key=f"val_{pompe}") and billet_kmf >= montant_kmf and montant_kmf > 0:
+        now = datetime.now()
+        num = now.strftime("%Y%m%d-%H%M%S") + f"-P{pompe}"
+
+        try:
+            conn.table("ventes_pompe").insert({
+                "carburant_id": c["id"],
+                "pompe": pompe,
+                "litres": round(litres, 2),
+                "montant": round(montant_kmf, 2),
+                "billet_recu": round(billet_kmf, 2),
+                "monnaie_rendue": round(monnaie_kmf, 2),
+                "numero_ticket": num,
+                "matricule": matricule if matricule else None,
+                "nom_client": nom_client if nom_client else None,
+            }).execute()
+
+            lignes = [
+                "=============================",
+                "Station-Service",
+                now.strftime("%d/%m/%Y %H:%M"),
+                "=============================",
+                f"Pompe     : n°{pompe}",
+                f"Carburant : {choix}",
+                f"Litres    : {litres:.2f} L",
+                f"Prix/L    : {prix:.0f} F",
+                f"Montant   : {montant_kmf:,.0f} F",
+            ]
+            if not devise_billet.startswith("KMF"):
+                lignes.append(f"Billet    : {formater_montant(billet, devise_billet)} (soit {billet_kmf:,.0f} F)")
+            else:
+                lignes.append(f"Billet    : {billet_kmf:,.0f} F")
+
+            if not data["devise_monnaie"].startswith("KMF"):
+                monnaie_affichee = convertir_depuis_kmf(monnaie_kmf, data["devise_monnaie"])
+                lignes.append(f"Monnaie   : {formater_montant(monnaie_affichee, data['devise_monnaie'])}")
+            else:
+                lignes.append(f"Monnaie   : {monnaie_kmf:,.0f} F")
+
+            if matricule:
+                lignes.append(f"Matricule : {matricule}")
+            if nom_client:
+                lignes.append(f"Client    : {nom_client}")
+            lignes.append(f"Ticket n° : {num}")
+            lignes.append("=============================")
+
+            data["ticket"] = {"numero": num, "texte": "\n".join(lignes)}
+            st.balloons()
+            st.rerun()
+
+        except Exception as e:
+            st.error(f"Erreur lors de l'enregistrement : {e}")
+
+
+# ============================================================
+# Onglet 2 — Facture multi-lignes
+# ============================================================
+def onglet_facture_multi():
+    st.subheader("🧾 Facture multi-lignes")
+    st.caption("Utilisez ce formulaire pour les clients qui achètent "
+               "plusieurs carburants ou plusieurs lignes en une fois. "
+               "Cette étape est **optionnelle**.")
+
+    if "facture_lignes" not in st.session_state:
+        st.session_state.facture_lignes = []
+
+    if "facture_validee" not in st.session_state:
+        st.session_state.facture_validee = None
+
+    if st.session_state.facture_validee is not None:
+        fact = st.session_state.facture_validee
+        st.success(f"Facture enregistrée. N° {fact['numero']}")
+
+        pdf_bytes = generer_pdf_facture_multi(fact)
+        st.download_button(
+            "📄 Télécharger la facture (PDF)",
+            data=pdf_bytes,
+            file_name=f"facture_{fact['numero']}.pdf",
+            mime="application/pdf",
+            use_container_width=True,
+            key=f"pdf_fact_{fact['numero']}",
+        )
+
+        st.markdown("### Récapitulatif")
+        st.write(f"**Client** : {fact.get('client_nom', '—')}")
+        if fact.get("client_societe"):
+            st.write(f"**Société** : {fact['client_societe']}")
+        st.write(f"**Date** : {fact['date_heure']}")
+        st.write(f"**Numéro** : {fact['numero']}")
+        st.write(f"**Total** : {fact['total']:,.0f} F")
+
+        st.markdown("**Lignes**")
+        for ligne in fact["lignes"]:
+            st.write(
+                f"- {ligne['description']} : {ligne['quantite']:.2f} × "
+                f"{ligne['prix_unitaire']:,.0f} F = {ligne['total_ligne']:,.0f} F"
+            )
+
+        if st.button("🔄 Nouvelle facture", type="primary", use_container_width=True):
+            st.session_state.facture_validee = None
+            st.session_state.facture_lignes = []
+            st.rerun()
+        return
+
+    st.markdown("#### Informations générales")
+    col1, col2 = st.columns(2)
+    with col1:
+        reference_client = st.text_input("Référence client", key="fact_ref")
+        client_nom = st.text_input("Nom du client", key="fact_cli_nom")
+        client_societe = st.text_input("Société (optionnel)", key="fact_cli_soc")
+    with col2:
+        client_adresse = st.text_input("Adresse (optionnel)", key="fact_cli_adr")
+        client_telephone = st.text_input("Téléphone (optionnel)", key="fact_cli_tel")
+        vendeur = st.text_input("Vendeur (pompiste)", key="fact_vendeur")
+
+    st.markdown("#### Lignes de la facture")
+
+    for i, ligne in enumerate(st.session_state.facture_lignes):
+        col1, col2, col3, col4, col5 = st.columns([2, 3, 1.5, 1.5, 0.5])
+        with col1:
+            st.write(f"**{ligne['quantite']:.2f}**")
+        with col2:
+            st.write(ligne["description"])
+        with col3:
+            st.write(f"{ligne['prix_unitaire']:,.0f} F")
+        with col4:
+            st.write(f"**{ligne['total_ligne']:,.0f} F**")
+        with col5:
+            if st.button("🗑️", key=f"del_ligne_{i}"):
+                st.session_state.facture_lignes.pop(i)
+                st.rerun()
+
+    st.markdown("#### Ajouter une ligne")
+
+    carburants = get_carburants()
+    noms = [c["nom"] for c in carburants]
+
+    with st.form("form_ajout_ligne"):
+        col1, col2 = st.columns(2)
+        with col1:
+            carburant_choisi = st.selectbox("Carburant", noms, key="fact_carb")
+            quantite_ligne = st.number_input(
+                "Quantité (L)", min_value=0.0, step=1.0, key="fact_qte"
+            )
+        with col2:
+            c_choisi = next(x for x in carburants if x["nom"] == carburant_choisi)
+            prix_ligne = float(c_choisi["prix_vente_actuel"])
+            st.metric("Prix unitaire", f"{prix_ligne:,.0f} F/L")
+            description = st.text_input(
+                "Description (optionnel)",
+                value=f"{carburant_choisi}",
+                key="fact_desc"
+            )
+
+        ajouter = st.form_submit_button("➕ Ajouter la ligne",
+                                        use_container_width=True)
+
+        if ajouter and quantite_ligne > 0:
+            st.session_state.facture_lignes.append({
+                "quantite": quantite_ligne,
+                "description": description or carburant_choisi,
+                "prix_unitaire": prix_ligne,
+                "total_ligne": quantite_ligne * prix_ligne,
+            })
+            st.rerun()
+
+    if st.session_state.facture_lignes:
+        sous_total = sum(l["total_ligne"] for l in st.session_state.facture_lignes)
+
+        st.markdown("#### Totaux")
+        col1, col2 = st.columns(2)
+        with col1:
+            st.metric("Sous-total", f"{sous_total:,.0f} F")
+        with col2:
+            taux_tva = st.number_input(
+                "TVA (%)", min_value=0.0, max_value=30.0, value=0.0, step=0.5,
+                key="fact_tva"
+            )
+
+        tva = sous_total * (taux_tva / 100)
+        total = sous_total + tva
+
+        col1, col2 = st.columns(2)
+        with col1:
+            st.metric("TVA", f"{tva:,.0f} F")
+        with col2:
+            st.metric("Total", f"{total:,.0f} F")
+
+        if st.button("✅ Valider la facture", type="primary",
+                     use_container_width=True):
+            now = datetime.now()
+            num = now.strftime("FA-%Y%m%d-%H%M%S")
+
+            try:
+                res = conn.table("factures").insert({
+                    "numero_facture": num,
+                    "date_facture": date.today().isoformat(),
+                    "client_nom": client_nom or None,
+                    "client_societe": client_societe or None,
+                    "client_adresse": client_adresse or None,
+                    "client_telephone": client_telephone or None,
+                    "reference_client": reference_client or None,
+                    "vendeur": vendeur or None,
+                    "poste": "Pompiste",
+                    "sous_total": sous_total,
+                    "tva": tva,
+                    "total": total,
+                }).execute()
+
+                facture_id = res.data[0]["id"]
+
+                for i, ligne in enumerate(st.session_state.facture_lignes):
+                    conn.table("factures_lignes").insert({
+                        "facture_id": facture_id,
+                        "quantite": ligne["quantite"],
+                        "description": ligne["description"],
+                        "prix_unitaire": ligne["prix_unitaire"],
+                        "total_ligne": ligne["total_ligne"],
+                        "ordre": i + 1,
+                    }).execute()
+
+                st.session_state.facture_validee = {
+                    "numero": num,
+                    "date_heure": now.strftime("%d/%m/%Y %H:%M"),
+                    "client_nom": client_nom,
+                    "client_societe": client_societe,
+                    "client_adresse": client_adresse,
+                    "client_telephone": client_telephone,
+                    "reference_client": reference_client,
+                    "vendeur": vendeur,
+                    "poste": "Pompiste",
+                    "lignes": list(st.session_state.facture_lignes),
+                    "sous_total": sous_total,
+                    "tva": tva,
+                    "taux_tva": taux_tva,
+                    "total": total,
+                }
+
+                st.balloons()
+                st.rerun()
+
+            except Exception as e:
+                st.error(f"Erreur lors de l'enregistrement : {e}")
+
+
+# ============================================================
+# Fonction principale
+# ============================================================
+def afficher():
+    st.header("⛽ Espace Pompiste")
+
+    tab1, tab2 = st.tabs(["💰 Vente rapide", "🧾 Facture multi-lignes"])
+
+    with tab1:
+        onglet_vente_rapide()
+    with tab2:
+        onglet_facture_multi()
+=============== FICHIER: ./vue_admin.py ===============
+import streamlit as st
+from utils import conn
+
+
+def afficher():
+    st.header("⚙️ Administration")
+    st.warning("⚠️ Zone sensible. Les actions ci-dessous sont **irréversibles**.")
+
+    st.subheader("Statistiques actuelles")
+
+    tables = ["mouvements_journaliers", "ventes_pompe", "achats",
+              "factures", "factures_lignes", "charges"]
+    for t in tables:
+        try:
+            res = conn.table(t).select("id", count="exact").execute()
+            count = res.count if res.count is not None else len(res.data)
+            st.write(f"- **{t}** : {count} enregistrement(s)")
+        except Exception as e:
+            st.write(f"- **{t}** : erreur ({e})")
+
+    st.markdown("---")
+    st.subheader("🗑️ Vider les données de test")
+
+    st.caption(
+        "Cette action supprime **toutes** les lignes des tables : "
+        "mouvements_journaliers, ventes_pompe, achats, factures, "
+        "factures_lignes, charges. Les tables carburants et utilisateurs "
+        "sont conservées."
+    )
+
+    confirmation = st.text_input(
+        "Tapez **SUPPRIMER** pour confirmer",
+        key="confirm_suppression",
+    )
+
+    if st.button("🗑️ Vider toutes les données", type="primary",
+                 disabled=(confirmation != "SUPPRIMER")):
+        try:
+            for t in ["factures_lignes", "factures", "ventes_pompe",
+                      "mouvements_journaliers", "achats", "charges"]:
+                conn.table(t).delete().gt("id", 0).execute()
+            st.success("✅ Toutes les données de test ont été supprimées.")
+            st.balloons()
+        except Exception as e:
+            st.error(f"Erreur : {e}")

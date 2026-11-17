@@ -5,4 +5,4 @@ __pycache__/
 *.pyc
 data/
 import_excel.py
-test_lecture.py
+test_lecture.py*.bak

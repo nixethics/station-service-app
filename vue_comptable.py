@@ -43,11 +43,77 @@ def onglet_saisie_jour():
     carburants = get_carburants()
     saisies = []
 
+    # Récupérer la saisie existante pour ce jour (si elle existe)
+    existante = (conn.table("mouvements_journaliers")
+                 .select("*")
+                 .eq("date", jour.isoformat())
+                 .execute())
+    existante_par_carb = {m["carburant_id"]: m for m in (existante.data or [])}
+
     for c in carburants:
         st.markdown(f"### {c['nom']}")
-        stock_debut = get_stock_fin_veille(c["id"], jour)
+
+        stock_debut_auto, date_source = get_stock_fin_veille(c["id"], jour)
         prix = get_prix_au(c["id"], jour)
-        st.caption(f"Stock début (reprise veille) : {stock_debut:.0f} L  |  Prix du jour : {prix:.0f} F/L")
+
+        # Si une saisie existe déjà pour ce jour, on utilise sa valeur verrouillée (Option A)
+        deja_saisi = existante_par_carb.get(c["id"])
+        if deja_saisi:
+            stock_debut = float(deja_saisi["stock_debut"])
+            verrouille = True
+        else:
+            stock_debut = stock_debut_auto
+            verrouille = False
+
+        # Affichage de la provenance du stock
+        if deja_saisi:
+            st.caption(f"Stock début verrouillé (saisie existante) : {stock_debut:.0f} L")
+        elif date_source:
+            st.caption(f"Stock début repris du **{pd.to_datetime(date_source).strftime('%d/%m/%Y')}** : {stock_debut:.0f} L")
+        else:
+            st.caption(f"Aucune saisie antérieure — stock début : {stock_debut:.0f} L")
+
+        # Bouton de recalcul (uniquement si le jour est déjà saisi)
+        if deja_saisi:
+            if st.button(f"🔄 Recalculer depuis la veille", key=f"recalc_{c['id']}_{jour.isoformat()}"):
+                nouveau_stock, _ = get_stock_fin_veille(c["id"], jour)
+                nouvelles_entrees = float(deja_saisi["entrees"])
+                nouvelles_ventes = float(deja_saisi["ventes"])
+                nouveau_stock_fin = nouveau_stock + nouvelles_entrees - nouvelles_ventes
+                conn.table("mouvements_journaliers").update({
+                    "stock_debut": nouveau_stock,
+                    "stock_fin": nouveau_stock_fin,
+                }).eq("id", deja_saisi["id"]).execute()
+                log_audit(
+                    get_initiales(),
+                    "mouvements_journaliers",
+                    deja_saisi["id"],
+                    "modification",
+                    {"stock_debut": stock_debut, "stock_fin": float(deja_saisi["stock_fin"])},
+                    {"stock_debut": nouveau_stock, "stock_fin": nouveau_stock_fin},
+                )
+                st.success(f"Stock début mis à jour : {nouveau_stock:.0f} L → Stock fin : {nouveau_stock_fin:.0f} L")
+                st.rerun()
+
+        # Champ stock début (désactivé si déjà saisi)
+        if verrouille:
+            st.info(f"🔒 Stock début verrouillé : **{stock_debut:.0f} L**")
+            stock_debut = st.number_input(
+                f"Stock début {c['nom']} (L)",
+                min_value=0.0, step=1.0,
+                value=float(stock_debut),
+                key=f"sd_{c['id']}_{jour.isoformat()}",
+                disabled=True,
+            )
+        else:
+            stock_debut = st.number_input(
+                f"Stock début {c['nom']} (L)",
+                min_value=0.0, step=1.0,
+                value=float(stock_debut),
+                key=f"sd_{c['id']}_{jour.isoformat()}",
+            )
+
+        st.caption(f"Prix du jour : {prix:.0f} F/L")
 
         col1, col2, col3 = st.columns(3)
         with col1:
@@ -101,7 +167,7 @@ def onglet_saisie_jour():
         st.success("Journée enregistrée ✅")
         st.balloons()
 
-
+        
 # ============================================================
 # Onglet 2 — Totaux mensuels
 # ============================================================
@@ -494,7 +560,7 @@ def onglet_bilan():
             total_penalites = sum(float(m["montant"]) for m in (res_mvt.data or []) if m["type"] == "penalite")
 
             res_cred = conn.table("credits").select("nom_entite, mensualite").eq("archive", False).execute()
-            total_mensualites = sum(float(c["mensualite"]) for c in res_cred.data) if res_cred.data else 0
+            total_mensualites = sum(float(c["mensualite"]) for c in res_cred.data if c.get("mensualite")) if res_cred.data else 0
             jours_dans_le_mois_fin = calendar.monthrange(fin.year, fin.month)[1]
             jours_periode = (fin - debut).days + 1
             ratio = jours_periode / jours_dans_le_mois_fin if jours_dans_le_mois_fin > 0 else 0
@@ -535,7 +601,8 @@ def onglet_bilan():
             for c in b["detail_fixes"]:
                 st.write(f"- {c['libelle']} : {float(c['montant']):,.0f} F")
             for c in b["detail_credits"]:
-                st.write(f"- Remboursement {c['nom_entite']} : {float(c['mensualite']) * b['ratio']:,.0f} F")
+                if c.get("mensualite"):
+                    st.write(f"- Remboursement {c['nom_entite']} : {float(c['mensualite']) * b['ratio']:,.0f} F")
             if b['detail_salaires']:
                 st.markdown(f"**- Salaires (Total : {b['salaires']:,.0f} F)**")
                 for s in b['detail_salaires']:
@@ -609,13 +676,17 @@ def onglet_bilan():
     with tab_achats:
         st.markdown("### Détail des Réceptions et Commandes")
 
-        col1, col2, col3 = st.columns(3)
+        col1, col2, col3, col4 = st.columns([1, 1, 1, 1.5])
         with col1:
-            debut_ach = st.date_input("Du", value=date.today().replace(day=1), key="a_debut")
+            debut_ach = st.date_input("Du", value=date.today() - timedelta(days=90), key="a_debut")
         with col2:
             fin_ach = st.date_input("Au", value=date.today(), key="a_fin")
         with col3:
             filtre_type = st.selectbox("Type", ["Tous", "Réceptions", "Commandes"], key="a_filtre")
+        with col4:
+            recherche = st.text_input("🔍 Rechercher N° BL/BC",
+                                       key="a_search",
+                                       placeholder="Ex: BL215... ou BC121...")
 
         res_ach = conn.table("achats").select("*").gte("date", debut_ach.isoformat()).lte("date", fin_ach.isoformat()).order("date", desc=True).execute()
 
@@ -632,107 +703,125 @@ def onglet_bilan():
             elif filtre_type == "Commandes":
                 df_a = df_a[df_a["type_operation"] == "commande"]
 
-            if "edit_achat_id" not in st.session_state:
-                st.session_state.edit_achat_id = None
+            if recherche and recherche.strip():
+                rech = recherche.strip().lower()
+                masque = pd.Series([False] * len(df_a), index=df_a.index)
+                if "numero_bl" in df_a.columns:
+                    masque = masque | df_a["numero_bl"].fillna("").str.lower().str.contains(rech, na=False)
+                if "numero_bc" in df_a.columns:
+                    masque = masque | df_a["numero_bc"].fillna("").str.lower().str.contains(rech, na=False)
+                df_a = df_a[masque]
 
-            # --- Affichage ligne par ligne ---
-            for _, a in df_a.iterrows():
-                ligne_id = a["id"]
-                deverrouillee = st.session_state.edit_achat_id == ligne_id
+            if df_a.empty:
+                st.info("Aucun résultat pour cette recherche.")
+            else:
+                st.caption(f"**{len(df_a)} ligne(s) trouvée(s)**")
 
-                if not deverrouillee:
-                    col1, col2, col3, col4, col5, col6, col7 = st.columns([1.3, 1, 1.2, 1.2, 1.2, 1, 0.5])
-                    col1.write(f"**{a['date']}**")
-                    col2.write(a["Type"])
-                    col3.write(a["Carburant"])
-                    col4.write(f"{float(a.get('quantite') or 0):,.0f} L")
-                    col5.write(f"{float(a.get('montant') or 0):,.0f} F")
-                    doc = a.get("document_url")
-                    if doc:
-                        col6.markdown(f'<a href="{doc}" target="_blank">📄 Voir</a>', unsafe_allow_html=True)
+                if "edit_achat_id" not in st.session_state:
+                    st.session_state.edit_achat_id = None
+
+                for _, a in df_a.iterrows():
+                    ligne_id = a["id"]
+                    deverrouillee = st.session_state.edit_achat_id == ligne_id
+
+                    num_bl = a.get("numero_bl") if pd.notna(a.get("numero_bl")) else "—"
+                    num_bc = a.get("numero_bc") if pd.notna(a.get("numero_bc")) else "—"
+
+                    if not deverrouillee:
+                        col1, col2, col3, col4, col5, col6, col7, col8, col9 = st.columns([1.2, 0.9, 1, 1.3, 1.3, 1.1, 1.1, 0.8, 0.5])
+                        col1.write(f"**{a['date']}**")
+                        col2.write(a["Type"])
+                        col3.write(a["Carburant"])
+                        col4.write(f"BL : {num_bl}")
+                        col5.write(f"BC : {num_bc}")
+                        col6.write(f"{float(a.get('quantite') or 0):,.0f} L")
+                        col7.write(f"{float(a.get('montant') or 0):,.0f} F")
+                        doc = a.get("document_url")
+                        if pd.notna(doc) and doc:
+                            col8.markdown(f'<a href="{doc}" target="_blank">📄</a>', unsafe_allow_html=True)
+                        else:
+                            col8.write("—")
+                        if col9.button("✏️", key=f"edit_a_{ligne_id}"):
+                            st.session_state.edit_achat_id = ligne_id
+                            st.rerun()
+                        st.markdown("---")
                     else:
-                        col6.write("—")
-                    if col7.button("✏️", key=f"edit_a_{ligne_id}"):
-                        st.session_state.edit_achat_id = ligne_id
-                        st.rerun()
-                    st.markdown("---")
-                else:
-                    with st.form(f"form_edit_achat_{ligne_id}"):
-                        st.markdown(f"**Modifier l'achat du {a['date']}**")
-                        cc1, cc2, cc3 = st.columns(3)
-                        new_date = cc1.date_input("Date", value=pd.to_datetime(a["date"]).date(), key=f"a_date_{ligne_id}")
-                        new_qte = cc2.number_input("Quantité (L)", value=float(a.get("quantite") or 0), min_value=0.0, key=f"a_qte_{ligne_id}")
-                        new_prix = cc3.number_input("Prix unitaire (F/L)", value=float(a.get("prix_unitaire") or 0), min_value=0.0, key=f"a_prix_{ligne_id}")
+                        with st.form(f"form_edit_achat_{ligne_id}"):
+                            st.markdown(f"**Modifier l'achat du {a['date']}**")
+                            cc1, cc2, cc3 = st.columns(3)
+                            new_date = cc1.date_input("Date", value=pd.to_datetime(a["date"]).date(), key=f"a_date_{ligne_id}")
+                            new_qte = cc2.number_input("Quantité (L)", value=float(a.get("quantite") or 0), min_value=0.0, key=f"a_qte_{ligne_id}")
+                            new_prix = cc3.number_input("Prix unitaire (F/L)", value=float(a.get("prix_unitaire") or 0), min_value=0.0, key=f"a_prix_{ligne_id}")
 
-                        cc4, cc5 = st.columns(2)
-                        new_num = cc4.text_input("N° BL/BC", value=str(a.get("numero_bl") or a.get("numero_bc") or ""), key=f"a_num_{ligne_id}")
-                        new_doc = cc5.file_uploader("Nouvelle preuve (optionnel)", type=["pdf", "png", "jpg", "jpeg"], key=f"a_doc_{ligne_id}")
+                            cc4, cc5 = st.columns(2)
+                            new_bl = cc4.text_input("N° BL", value=str(a.get("numero_bl") or ""), key=f"a_bl_{ligne_id}")
+                            new_bc = cc5.text_input("N° BC", value=str(a.get("numero_bc") or ""), key=f"a_bc_{ligne_id}")
 
-                        new_montant = new_qte * new_prix
-                        st.caption(f"Montant recalculé : **{new_montant:,.0f} F**")
+                            cc6, cc7 = st.columns(2)
+                            new_num_cheque = cc6.text_input("N° chèque", value=str(a.get("numero_cheque") or ""), key=f"a_chq_{ligne_id}")
+                            new_doc = cc7.file_uploader("Nouvelle preuve (optionnel)", type=["pdf", "png", "jpg", "jpeg"], key=f"a_doc_{ligne_id}")
 
-                        col_save, col_cancel, col_del = st.columns(3)
-                        with col_save:
-                            save = st.form_submit_button("💾 Enregistrer", use_container_width=True)
-                        with col_cancel:
-                            cancel = st.form_submit_button("❌ Annuler", use_container_width=True)
-                        with col_del:
-                            delete = st.form_submit_button("🗑️ Supprimer", use_container_width=True)
+                            new_montant = new_qte * new_prix
+                            st.caption(f"Montant recalculé : **{new_montant:,.0f} F**")
 
-                        if save:
-                            try:
-                                update_data = {
-                                    "date": new_date.isoformat(),
-                                    "quantite": new_qte,
-                                    "prix_unitaire": new_prix,
-                                    "montant": new_montant,
-                                }
-                                if a["type_operation"] == "reception":
-                                    update_data["numero_bl"] = new_num or None
-                                else:
-                                    update_data["numero_bc"] = new_num or None
-                                    update_data["quantite_commandee"] = new_qte
+                            col_save, col_cancel, col_del = st.columns(3)
+                            with col_save:
+                                save = st.form_submit_button("💾 Enregistrer", use_container_width=True)
+                            with col_cancel:
+                                cancel = st.form_submit_button("❌ Annuler", use_container_width=True)
+                            with col_del:
+                                delete = st.form_submit_button("🗑️ Supprimer", use_container_width=True)
 
-                                if new_doc is not None:
-                                    if new_doc.type in ["image/jpeg", "image/png"]:
-                                        file_bytes = compress_image(new_doc)
-                                        ext = "jpg"
-                                    else:
-                                        file_bytes = new_doc.read()
-                                        ext = new_doc.name.split(".")[-1]
-                                    file_name = f"achats/{datetime.now().strftime('%Y%m%d%H%M%S')}_{uuid.uuid4().hex[:8]}.{ext}"
-                                    conn.storage.from_("justificatifs").upload(path=file_name, file=file_bytes)
-                                    update_data["document_url"] = conn.storage.from_("justificatifs").get_public_url(file_name)
+                            if save:
+                                try:
+                                    update_data = {
+                                        "date": new_date.isoformat(),
+                                        "quantite": new_qte,
+                                        "prix_unitaire": new_prix,
+                                        "montant": new_montant,
+                                        "numero_bl": new_bl or None,
+                                        "numero_bc": new_bc or None,
+                                        "numero_cheque": new_num_cheque or None,
+                                    }
+                                    if new_doc is not None:
+                                        if new_doc.type in ["image/jpeg", "image/png"]:
+                                            file_bytes = compress_image(new_doc)
+                                            ext = "jpg"
+                                        else:
+                                            file_bytes = new_doc.read()
+                                            ext = new_doc.name.split(".")[-1]
+                                        file_name = f"achats/{datetime.now().strftime('%Y%m%d%H%M%S')}_{uuid.uuid4().hex[:8]}.{ext}"
+                                        conn.storage.from_("justificatifs").upload(path=file_name, file=file_bytes)
+                                        update_data["document_url"] = conn.storage.from_("justificatifs").get_public_url(file_name)
 
-                                conn.table("achats").update(update_data).eq("id", ligne_id).execute()
-                                log_audit(get_initiales(), "achats", ligne_id, "modification",
-                                          {k: a.get(k) for k in update_data}, update_data)
+                                    conn.table("achats").update(update_data).eq("id", ligne_id).execute()
+                                    log_audit(get_initiales(), "achats", ligne_id, "modification",
+                                              {k: a.get(k) for k in update_data}, update_data)
+                                    st.session_state.edit_achat_id = None
+                                    st.success("Achat modifié ✅")
+                                    st.rerun()
+                                except Exception as e:
+                                    st.error(f"Erreur : {e}")
+
+                            if cancel:
                                 st.session_state.edit_achat_id = None
-                                st.success("Achat modifié ✅")
                                 st.rerun()
-                            except Exception as e:
-                                st.error(f"Erreur : {e}")
 
-                        if cancel:
-                            st.session_state.edit_achat_id = None
-                            st.rerun()
+                            if delete:
+                                conn.table("achats").delete().eq("id", ligne_id).execute()
+                                st.session_state.edit_achat_id = None
+                                st.success("Achat supprimé ✅")
+                                st.rerun()
+                        st.markdown("---")
 
-                        if delete:
-                            conn.table("achats").delete().eq("id", ligne_id).execute()
-                            st.session_state.edit_achat_id = None
-                            st.success("Achat supprimé ✅")
-                            st.rerun()
+                st.markdown("### Totaux sur la période")
+                receptions = df_a[df_a["type_operation"] == "reception"] if not df_a.empty else pd.DataFrame()
+                commandes = df_a[df_a["type_operation"] == "commande"] if not df_a.empty else pd.DataFrame()
 
-            st.markdown("---")
-            st.markdown("#### Totaux sur la période")
-            receptions = df_a[df_a["type_operation"] == "reception"] if not df_a.empty else pd.DataFrame()
-            commandes = df_a[df_a["type_operation"] == "commande"] if not df_a.empty else pd.DataFrame()
-
-            c1, c2, c3 = st.columns(3)
-            c1.metric("Litres reçus", f"{receptions['quantite'].sum() if not receptions.empty else 0:,.0f} L")
-            c2.metric("Litres commandés", f"{commandes['quantite_commandee'].fillna(0).sum() if not commandes.empty else 0:,.0f} L")
-            c3.metric("Montant achats", f"{receptions['montant'].sum() if not receptions.empty else 0:,.0f} F")
-
+                c1, c2, c3 = st.columns(3)
+                c1.metric("Litres reçus", f"{receptions['quantite'].sum() if not receptions.empty else 0:,.0f} L")
+                c2.metric("Litres commandés", f"{commandes['quantite_commandee'].fillna(0).sum() if not commandes.empty else 0:,.0f} L")
+                c3.metric("Montant achats", f"{receptions['montant'].sum() if not receptions.empty else 0:,.0f} F")
 
 # ============================================================
 # Onglet 6 — Historique et correction

@@ -12,18 +12,22 @@ conn = get_conn()
 
 
 def get_stock_fin_veille(carburant_id: int, jour: date):
-    """Récupère le stock_fin de la veille (équivalent Excel : référence à la ligne du dessus)"""
-    hier = jour - timedelta(days=1)
+    """
+    Récupère le dernier stock_fin connu AVANT la date donnée
+    (pas forcément la veille exacte : le dernier jour saisi avant T0).
+    Retourne (stock_fin, date_source) ou (0.0, None).
+    """
     result = (conn.table("mouvements_journaliers")
-              .select("stock_fin")
+              .select("date, stock_fin")
               .eq("carburant_id", carburant_id)
-              .eq("date", hier.isoformat())
+              .lt("date", jour.isoformat())
+              .order("date", desc=True)
+              .limit(1)
               .execute())
     if result.data:
-        return float(result.data[0]["stock_fin"])
-    return 0.0
-
-
+        return float(result.data[0]["stock_fin"]), result.data[0]["date"]
+    return 0.0, None
+    
 def get_prix_actuel(carburant_id: int):
     """Récupère le prix de vente actuel d'un carburant (prix du jour)."""
     return get_prix_au(carburant_id, date.today())

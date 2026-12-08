@@ -159,15 +159,42 @@ def onglet_saisie_jour():
             "perte": perte, "montant_reel_recu": montant_reel if montant_reel > 0 else None,
             "saisi_par": initiales,
         })
+    # Avertissement si le jour existe déjà
+    if existante.data and len(existante.data) > 0:
+        st.warning(
+            f"⚠️ Le **{jour.strftime('%d/%m/%Y')}** a déjà été saisi. "
+            f"Enregistrer va écraser les anciennes valeurs et **recalculer en cascade** "
+            f"tous les jours suivants déjà saisis."
+        )
 
     if st.button("💾 Enregistrer le jour", type="primary", key="btn_saisie"):
+        # 1. Sauvegarder le jour J
         for s in saisies:
             s["date"] = jour.isoformat()
             sauvegarder_mouvement(s)
+
+        # 2. Recalculer en cascade tous les jours suivants
+        total_updated = 0
+        detail_par_carb = []
+        for s in saisies:
+            n = recalculer_cascade(s["carburant_id"], jour.isoformat(), initiales)
+            if n > 0:
+                total_updated += n
+                carb_nom = next(
+                    (c["nom"] for c in carburants if c["id"] == s["carburant_id"]), "?"
+                )
+                detail_par_carb.append(f"{carb_nom} : {n} jour(s)")
+
+        # 3. Message de succès
         st.success("Journée enregistrée ✅")
+        if total_updated > 0:
+            st.info(
+                f"🔄 **Recalcul en cascade** : {total_updated} mouvement(s) suivants mis à jour.\n\n"
+                + "\n".join(f"- {d}" for d in detail_par_carb)
+            )
         st.balloons()
 
-        
+
 # ============================================================
 # Onglet 2 — Totaux mensuels
 # ============================================================

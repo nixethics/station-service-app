@@ -43,11 +43,77 @@ def onglet_saisie_jour():
     carburants = get_carburants()
     saisies = []
 
+    # Récupérer la saisie existante pour ce jour (si elle existe)
+    existante = (conn.table("mouvements_journaliers")
+                 .select("*")
+                 .eq("date", jour.isoformat())
+                 .execute())
+    existante_par_carb = {m["carburant_id"]: m for m in (existante.data or [])}
+
     for c in carburants:
         st.markdown(f"### {c['nom']}")
-        stock_debut = get_stock_fin_veille(c["id"], jour)
+
+        stock_debut_auto, date_source = get_stock_fin_veille(c["id"], jour)
         prix = get_prix_au(c["id"], jour)
-        st.caption(f"Stock début (reprise veille) : {stock_debut:.0f} L  |  Prix du jour : {prix:.0f} F/L")
+
+        # Si une saisie existe déjà pour ce jour, on utilise sa valeur verrouillée (Option A)
+        deja_saisi = existante_par_carb.get(c["id"])
+        if deja_saisi:
+            stock_debut = float(deja_saisi["stock_debut"])
+            verrouille = True
+        else:
+            stock_debut = stock_debut_auto
+            verrouille = False
+
+        # Affichage de la provenance du stock
+        if deja_saisi:
+            st.caption(f"Stock début verrouillé (saisie existante) : {stock_debut:.0f} L")
+        elif date_source:
+            st.caption(f"Stock début repris du **{pd.to_datetime(date_source).strftime('%d/%m/%Y')}** : {stock_debut:.0f} L")
+        else:
+            st.caption(f"Aucune saisie antérieure — stock début : {stock_debut:.0f} L")
+
+        # Bouton de recalcul (uniquement si le jour est déjà saisi)
+        if deja_saisi:
+            if st.button(f"🔄 Recalculer depuis la veille", key=f"recalc_{c['id']}_{jour.isoformat()}"):
+                nouveau_stock, _ = get_stock_fin_veille(c["id"], jour)
+                nouvelles_entrees = float(deja_saisi["entrees"])
+                nouvelles_ventes = float(deja_saisi["ventes"])
+                nouveau_stock_fin = nouveau_stock + nouvelles_entrees - nouvelles_ventes
+                conn.table("mouvements_journaliers").update({
+                    "stock_debut": nouveau_stock,
+                    "stock_fin": nouveau_stock_fin,
+                }).eq("id", deja_saisi["id"]).execute()
+                log_audit(
+                    get_initiales(),
+                    "mouvements_journaliers",
+                    deja_saisi["id"],
+                    "modification",
+                    {"stock_debut": stock_debut, "stock_fin": float(deja_saisi["stock_fin"])},
+                    {"stock_debut": nouveau_stock, "stock_fin": nouveau_stock_fin},
+                )
+                st.success(f"Stock début mis à jour : {nouveau_stock:.0f} L → Stock fin : {nouveau_stock_fin:.0f} L")
+                st.rerun()
+
+        # Champ stock début (désactivé si déjà saisi)
+        if verrouille:
+            st.info(f"🔒 Stock début verrouillé : **{stock_debut:.0f} L**")
+            stock_debut = st.number_input(
+                f"Stock début {c['nom']} (L)",
+                min_value=0.0, step=1.0,
+                value=float(stock_debut),
+                key=f"sd_{c['id']}_{jour.isoformat()}",
+                disabled=True,
+            )
+        else:
+            stock_debut = st.number_input(
+                f"Stock début {c['nom']} (L)",
+                min_value=0.0, step=1.0,
+                value=float(stock_debut),
+                key=f"sd_{c['id']}_{jour.isoformat()}",
+            )
+
+        st.caption(f"Prix du jour : {prix:.0f} F/L")
 
         col1, col2, col3 = st.columns(3)
         with col1:
@@ -93,12 +159,39 @@ def onglet_saisie_jour():
             "perte": perte, "montant_reel_recu": montant_reel if montant_reel > 0 else None,
             "saisi_par": initiales,
         })
+    # Avertissement si le jour existe déjà
+    if existante.data and len(existante.data) > 0:
+        st.warning(
+            f"⚠️ Le **{jour.strftime('%d/%m/%Y')}** a déjà été saisi. "
+            f"Enregistrer va écraser les anciennes valeurs et **recalculer en cascade** "
+            f"tous les jours suivants déjà saisis."
+        )
 
     if st.button("💾 Enregistrer le jour", type="primary", key="btn_saisie"):
+        # 1. Sauvegarder le jour J
         for s in saisies:
             s["date"] = jour.isoformat()
             sauvegarder_mouvement(s)
+
+        # 2. Recalculer en cascade tous les jours suivants
+        total_updated = 0
+        detail_par_carb = []
+        for s in saisies:
+            n = recalculer_cascade(s["carburant_id"], jour.isoformat(), initiales)
+            if n > 0:
+                total_updated += n
+                carb_nom = next(
+                    (c["nom"] for c in carburants if c["id"] == s["carburant_id"]), "?"
+                )
+                detail_par_carb.append(f"{carb_nom} : {n} jour(s)")
+
+        # 3. Message de succès
         st.success("Journée enregistrée ✅")
+        if total_updated > 0:
+            st.info(
+                f"🔄 **Recalcul en cascade** : {total_updated} mouvement(s) suivants mis à jour.\n\n"
+                + "\n".join(f"- {d}" for d in detail_par_carb)
+            )
         st.balloons()
 
 

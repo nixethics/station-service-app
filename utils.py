@@ -27,7 +27,7 @@ def get_stock_fin_veille(carburant_id: int, jour: date):
     if result.data:
         return float(result.data[0]["stock_fin"]), result.data[0]["date"]
     return 0.0, None
-    
+
 def get_prix_actuel(carburant_id: int):
     """Récupère le prix de vente actuel d'un carburant (prix du jour)."""
     return get_prix_au(carburant_id, date.today())
@@ -89,3 +89,60 @@ def log_audit(utilisateur, table_cible, ligne_id, action, ancienne, nouvelle):
         }).execute()
     except Exception as e:
         st.warning(f"Impossible d'écrire dans le journal d'audit : {e}")
+
+        def recalculer_cascade(carburant_id: int, date_debut_iso: str, utilisateur: str = "cascade"):
+    """
+    Recalcule en cascade stock_debut et stock_fin de tous les mouvements
+    postérieurs à date_debut_iso pour ce carburant.
+
+    - Ne touche PAS aux entrees/ventes (données métier).
+    - Applique la règle max(0, stock_fin) : un stock négatif n'est pas reporté.
+    - Retourne le nombre de mouvements effectivement modifiés.
+    """
+    # 1. Récupérer le stock_fin du jour J (qu'on vient d'enregistrer)
+    res_jour = (conn.table("mouvements_journaliers")
+                .select("stock_fin")
+                .eq("carburant_id", carburant_id)
+                .eq("date", date_debut_iso)
+                .execute())
+    if not res_jour.data:
+        return 0
+
+    stock_courant = max(0.0, float(res_jour.data[0]["stock_fin"]))
+
+    # 2. Récupérer tous les mouvements suivants, triés par date
+    res = (conn.table("mouvements_journaliers")
+           .select("id, date, entrees, ventes, stock_debut, stock_fin")
+           .eq("carburant_id", carburant_id)
+           .gt("date", date_debut_iso)
+           .order("date")
+           .execute())
+    if not res.data:
+        return 0
+
+    updated = 0
+    for m in res.data:
+        ancien_sd = float(m["stock_debut"])
+        ancien_sf = float(m["stock_fin"])
+
+        nouveau_sd = stock_courant
+        nouveau_sf = nouveau_sd + float(m["entrees"]) - float(m["ventes"])
+
+        # Mettre à jour seulement si ça a changé (tolérance 0.01 L)
+        if abs(ancien_sd - nouveau_sd) > 0.01 or abs(ancien_sf - nouveau_sf) > 0.01:
+            conn.table("mouvements_journaliers").update({
+                "stock_debut": nouveau_sd,
+                "stock_fin": nouveau_sf,
+            }).eq("id", m["id"]).execute()
+
+            log_audit(
+                utilisateur, "mouvements_journaliers", m["id"], "modification",
+                {"stock_debut": ancien_sd, "stock_fin": ancien_sf},
+                {"stock_debut": nouveau_sd, "stock_fin": nouveau_sf, "raison": "cascade"},
+            )
+            updated += 1
+
+        # Préparer le stock pour le jour suivant
+        stock_courant = max(0.0, nouveau_sf)
+
+    return updated

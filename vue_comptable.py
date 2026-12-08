@@ -53,8 +53,16 @@ def onglet_saisie_jour():
     for c in carburants:
         st.markdown(f"### {c['nom']}")
 
-        stock_debut_auto, date_source = get_stock_fin_veille(c["id"], jour)
+        stock_debut_auto, date_source, stock_reel_veille = get_stock_fin_veille(c["id"], jour)
         prix = get_prix_au(c["id"], jour)
+        
+          # 2. ⚠️ BONUS ICI — alerte anomalie de la veille (AVANT le if deja_saisi)
+        if stock_reel_veille < 0:
+            st.error(
+                f"⚠️ **Anomalie de stock hier** : {abs(stock_reel_veille):,.0f} L manquants "
+                f"(stock réel : {stock_reel_veille:,.0f} L). "
+                f"Reporté à **0 L** aujourd'hui."
+            )
 
         # Si une saisie existe déjà pour ce jour, on utilise sa valeur verrouillée (Option A)
         deja_saisi = existante_par_carb.get(c["id"])
@@ -76,7 +84,7 @@ def onglet_saisie_jour():
         # Bouton de recalcul (uniquement si le jour est déjà saisi)
         if deja_saisi:
             if st.button(f"🔄 Recalculer depuis la veille", key=f"recalc_{c['id']}_{jour.isoformat()}"):
-                nouveau_stock, _ = get_stock_fin_veille(c["id"], jour)
+                nouveau_stock, _, _ = get_stock_fin_veille(c["id"], jour)
                 nouvelles_entrees = float(deja_saisi["entrees"])
                 nouvelles_ventes = float(deja_saisi["ventes"])
                 nouveau_stock_fin = nouveau_stock + nouvelles_entrees - nouvelles_ventes
@@ -100,7 +108,7 @@ def onglet_saisie_jour():
             st.info(f"🔒 Stock début verrouillé : **{stock_debut:.0f} L**")
             stock_debut = st.number_input(
                 f"Stock début {c['nom']} (L)",
-                min_value=0.0, step=1.0,
+                step=1.0,
                 value=float(stock_debut),
                 key=f"sd_{c['id']}_{jour.isoformat()}",
                 disabled=True,

@@ -13,9 +13,10 @@ conn = get_conn()
 
 def get_stock_fin_veille(carburant_id: int, jour: date):
     """
-    Récupère le dernier stock_fin connu AVANT la date donnée
-    (pas forcément la veille exacte : le dernier jour saisi avant T0).
-    Retourne (stock_fin, date_source) ou (0.0, None).
+    Récupère le stock_fin de la veille.
+    Retourne (stock_a_reporter, date_source, stock_reel).
+    - stock_a_reporter = max(0, stock_fin) → jamais de négatif reporté
+    - stock_reel = la valeur brute (peut être négative → anomalie)
     """
     result = (conn.table("mouvements_journaliers")
               .select("date, stock_fin")
@@ -25,8 +26,11 @@ def get_stock_fin_veille(carburant_id: int, jour: date):
               .limit(1)
               .execute())
     if result.data:
-        return float(result.data[0]["stock_fin"]), result.data[0]["date"]
-    return 0.0, None
+        stock_reel = float(result.data[0]["stock_fin"])
+        date_src = result.data[0]["date"]
+        return max(0.0, stock_reel), date_src, stock_reel
+    return 0.0, None, 0.0
+
 
 def get_prix_actuel(carburant_id: int):
     """Récupère le prix de vente actuel d'un carburant (prix du jour)."""
@@ -55,7 +59,6 @@ def get_prix_au(carburant_id: int, jour):
     if result.data:
         return float(result.data[0]["prix_vente"])
 
-    # Fallback : si rien dans l'historique, on prend le prix du carburant
     fallback = (conn.table("carburants")
                 .select("prix_vente_actuel")
                 .eq("id", carburant_id)
@@ -63,6 +66,7 @@ def get_prix_au(carburant_id: int, jour):
     if fallback.data:
         return float(fallback.data[0]["prix_vente_actuel"])
     return 0.0
+
 
 def get_carburants():
     result = conn.table("carburants").select("*").order("id").execute()
@@ -90,7 +94,8 @@ def log_audit(utilisateur, table_cible, ligne_id, action, ancienne, nouvelle):
     except Exception as e:
         st.warning(f"Impossible d'écrire dans le journal d'audit : {e}")
 
-        def recalculer_cascade(carburant_id: int, date_debut_iso: str, utilisateur: str = "cascade"):
+
+def recalculer_cascade(carburant_id: int, date_debut_iso: str, utilisateur: str = "cascade"):
     """
     Recalcule en cascade stock_debut et stock_fin de tous les mouvements
     postérieurs à date_debut_iso pour ce carburant.
@@ -99,7 +104,7 @@ def log_audit(utilisateur, table_cible, ligne_id, action, ancienne, nouvelle):
     - Applique la règle max(0, stock_fin) : un stock négatif n'est pas reporté.
     - Retourne le nombre de mouvements effectivement modifiés.
     """
-    # 1. Récupérer le stock_fin du jour J (qu'on vient d'enregistrer)
+    # 1. Récupérer le stock_fin du jour J
     res_jour = (conn.table("mouvements_journaliers")
                 .select("stock_fin")
                 .eq("carburant_id", carburant_id)
@@ -128,7 +133,6 @@ def log_audit(utilisateur, table_cible, ligne_id, action, ancienne, nouvelle):
         nouveau_sd = stock_courant
         nouveau_sf = nouveau_sd + float(m["entrees"]) - float(m["ventes"])
 
-        # Mettre à jour seulement si ça a changé (tolérance 0.01 L)
         if abs(ancien_sd - nouveau_sd) > 0.01 or abs(ancien_sf - nouveau_sf) > 0.01:
             conn.table("mouvements_journaliers").update({
                 "stock_debut": nouveau_sd,
@@ -142,7 +146,6 @@ def log_audit(utilisateur, table_cible, ligne_id, action, ancienne, nouvelle):
             )
             updated += 1
 
-        # Préparer le stock pour le jour suivant
         stock_courant = max(0.0, nouveau_sf)
 
     return updated
